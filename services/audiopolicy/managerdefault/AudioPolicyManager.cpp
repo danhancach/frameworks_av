@@ -4103,13 +4103,35 @@ status_t AudioPolicyManager::setVolumeIndexForGroup(volume_group_t group, uid_t 
             }
 
             DeviceTypeSet outputDevices = desc->devices().types();
-            if (outputDevices.erase(AUDIO_DEVICE_OUT_SPEAKER_SAFE)) {
-                outputDevices.insert(AUDIO_DEVICE_OUT_SPEAKER);
+            // SPEAKER va SPEAKER_SAFE cung family volume (cung DEVICE_CATEGORY_SPEAKER).
+            // UI/forVolume alias SAFE->SPEAKER; playback am bao route SAFE (speaker_safe_out).
+            // Khong remap SAFE->SPEAKER tren outputDevices: setVolume yeu cau device nam trong
+            // supportedDevices() cua output (SAFE-only se reject SPEAKER -> gain khong doi ngay).
+            DeviceTypeSet devicesForMatch = outputDevices;
+            const bool outputHasSpeakerFamily =
+                    outputDevices.count(AUDIO_DEVICE_OUT_SPEAKER) != 0
+                    || outputDevices.count(AUDIO_DEVICE_OUT_SPEAKER_SAFE) != 0;
+            if (outputHasSpeakerFamily) {
+                devicesForMatch.insert(AUDIO_DEVICE_OUT_SPEAKER);
+                devicesForMatch.insert(AUDIO_DEVICE_OUT_SPEAKER_SAFE);
             }
             if (device != AUDIO_DEVICE_OUT_DEFAULT_FOR_VOLUME) {
-                if (outputDevices.find(device) == outputDevices.end()
-                        || attrDevices.find(Volume::getDeviceForVolume(outputDevices))
-                            == attrDevices.end()) {
+                const bool deviceIsSpeakerFamily =
+                        device == AUDIO_DEVICE_OUT_SPEAKER
+                        || device == AUDIO_DEVICE_OUT_SPEAKER_SAFE;
+                const bool outputMatchesDevice =
+                        devicesForMatch.find(device) != devicesForMatch.end()
+                        || (deviceIsSpeakerFamily && outputHasSpeakerFamily);
+                audio_devices_t outputVolDevice =
+                        Volume::getDeviceForVolume(outputDevices);
+                // getDeviceForVolume alias SAFE->SPEAKER; attrDevices co the chua SPEAKER
+                // (forVolume) hoac SAFE (insert tu AudioService mirror).
+                const bool attrMatchesOutput =
+                        attrDevices.find(outputVolDevice) != attrDevices.end()
+                        || (outputHasSpeakerFamily
+                            && (attrDevices.count(AUDIO_DEVICE_OUT_SPEAKER) != 0
+                                || attrDevices.count(AUDIO_DEVICE_OUT_SPEAKER_SAFE) != 0));
+                if (!outputMatchesDevice || !attrMatchesOutput) {
                     continue; // next output
                 }
             }
@@ -4130,6 +4152,8 @@ status_t AudioPolicyManager::setVolumeIndexForGroup(volume_group_t group, uid_t 
             //FIXME: workaround for truncated touch sounds
             // delayed volume change for system stream to be removed when the problem is
             // handled by system UI
+            // Truyen outputDevices that (SAFE neu dang SAFE) de setVolume/HW gain match port.
+            // Index da sync SPEAKER<->SAFE o AudioService; curve category SPEAKER giong nhau.
             status_t volStatus = checkAndSetVolume(curves, vs, index, desc, outputDevices,
                     /*adjustAttenuation*/true, (vs == toVolumeSource(AUDIO_STREAM_SYSTEM, false)) ?
                     TOUCH_SOUND_FIXED_DELAY_MS : 0);
