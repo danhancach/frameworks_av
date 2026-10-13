@@ -64,6 +64,7 @@
 #include <media/MediaCodecBuffer.h>
 #include <media/MediaCodecInfo.h>
 #include <media/MediaMetricsItem.h>
+#include <media/SonyDseeCodecClient.h>
 #include <media/MediaResource.h>
 #include <media/NdkMediaErrorPriv.h>
 #include <media/NdkMediaFormat.h>
@@ -453,6 +454,8 @@ struct MediaCodec::ResourceManagerServiceProxy :
     inline void setImportance(int importance) {
         mImportance = importance;
     }
+
+    uid_t clientUid() const { return mUid; }
 
 private:
     // To get the binder interface to ResourceManagerService.
@@ -4939,6 +4942,22 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                     }
 
                     postPendingRepliesAndDeferredMessages("kWhatComponentConfigured");
+
+                    // Notify Sony PAL DSEE of active audio decoder (uses mInputFormat for decoders).
+                    if (!(mFlags & kFlagIsEncoder) && mDomain == DOMAIN_AUDIO &&
+                            interestingFormat != nullptr) {
+                        AString mime;
+                        if (interestingFormat->findString("mime", &mime) &&
+                                mime.startsWithIgnoreCase("audio/")) {
+                            int32_t bitrate = 0;
+                            interestingFormat->findInt32("bitrate", &bitrate);
+                            if (bitrate == 0) {
+                                interestingFormat->findInt32(KEY_BIT_RATE, &bitrate);
+                            }
+                            const uid_t uid = mResourceManagerProxy->clientUid();
+                            sonyDseeNotifyCodecClient(uid, mime.c_str(), bitrate, true);
+                        }
+                    }
 
                     // augment our media metrics info, now that we know more things
                     // such as what the codec extracted from any CSD passed in.
