@@ -29,6 +29,9 @@ class IAudioPolicyServiceLocal : public virtual RefBase {
 
     virtual IAudioPolicyService::HardeningOverride getHardeningOverride() const = 0;
 
+    // Sony Dolby/DSEE: re-open music tracks when effect routing (DIRECT vs PRIMARY) changes.
+    virtual void invalidateMusicStreamsForSonyRouting(bool invalidateAll = false) = 0;
+
     virtual ~IAudioPolicyServiceLocal() = default;
 };
 

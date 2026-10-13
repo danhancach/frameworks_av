@@ -133,6 +133,10 @@ public:
         virtual status_t startOutput(
                 audio_port_handle_t portId, float* volume, bool* muted);
         virtual status_t stopOutput(audio_port_handle_t portId);
+
+        // Sony Dolby/DSEE: invalidate music tracks on wrong output (DIRECT vs PRIMARY).
+        void sonyInvalidateMismatchedMusicTracks();
+        void sonyInvalidateAllMusicTracks();
         virtual bool releaseOutput(audio_port_handle_t portId);
         virtual status_t forceReleaseDirectOutput(audio_io_handle_t output);
 

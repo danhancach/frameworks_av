@@ -18,6 +18,8 @@ cc_library_shared {
     srcs: [
         "AudioPolicyManager.cpp",
         "EngineLibrary.cpp",
+        "SonyDolbyAudioPolicy.cpp",
+        "Sony360RAudioPolicy.cpp",
     ],
 
     export_include_dirs: ["."],

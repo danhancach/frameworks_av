@@ -56,6 +56,8 @@
 #include <utils/Log.h>
 
 #include "AudioPolicyManager.h"
+#include "SonyDolbyAudioPolicy.h"
+#include "Sony360RAudioPolicy.h"
 #include "SpatializerHelper.h"
 #include "TypeConverter.h"
 
@@ -1421,6 +1423,9 @@ status_t AudioPolicyManager::getOutputForAttrInt(
         resultAttr->flags = static_cast<audio_flags_mask_t>(resultAttr->flags | it->second);
     }
     *stream = mEngine->getStreamTypeForAttributes(*resultAttr);
+    sonyDolbyAdjustOutputFlags(mpClientInterface, *stream, flags);
+    sony360RaAdjustOutputFlags(mpClientInterface, *stream, config, flags);
+    sonyUpdate360RaContentsForConfig(mpClientInterface, *stream, config);
 
     ALOGV("%s() attributes=%s stream=%s session %d selectedDeviceId %d", __func__,
           toString(*resultAttr).c_str(), toString(*stream).c_str(), session, requestedPortId);
@@ -1730,6 +1735,12 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
 
     *output = AUDIO_IO_HANDLE_NONE;
 
+    // Block direct when Dolby mixer routing; allow DIRECT when DSEE routing wins.
+    if (stream == AUDIO_STREAM_MUSIC && sonyUsesDolbyRouting(mpClientInterface) &&
+            !sonyUsesDseeRouting(mpClientInterface)) {
+        return NAME_NOT_FOUND;
+    }
+
     // skip direct output selection if the request can obviously be attached to a mixed output
     // and not explicitly requested
     if (((flags & AUDIO_OUTPUT_FLAG_DIRECT) == 0) &&
@@ -1748,15 +1759,57 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
     // Do not allow offloading if one non offloadable effect is enabled or MasterMono is enabled.
     // This prevents creating an offloaded track and tearing it down immediately after start
     // when audioflinger detects there is an active non offloadable effect.
+    audio_config_t openConfig = *config;
     sp<IOProfile> profile;
-    if (((flags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) == 0) ||
-            !(mEffects.isNonOffloadableEffectEnabled(session) || mMasterMono)) {
-        profile = getProfileForOutput(
-                devices, config->sample_rate, config->format, config->channel_mask,
+
+    auto lookupDirectProfile = [&](audio_format_t fmt) -> sp<IOProfile> {
+        if ((flags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0 &&
+                (mEffects.isNonOffloadableEffectEnabled(session) || mMasterMono)) {
+            return nullptr;
+        }
+        return getProfileForOutput(
+                devices, openConfig.sample_rate, fmt, openConfig.channel_mask,
                 flags, true /* directOnly */);
+    };
+
+    if (stream == AUDIO_STREAM_MUSIC && sonyUsesDseeRouting(mpClientInterface) &&
+            (flags & AUDIO_OUTPUT_FLAG_DIRECT) != 0 &&
+            (flags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) == 0) {
+        // direct_pcm profiles are integer PCM only (stock DSEE uses pcm32 DIRECT).
+        // Client may request PCM_FLOAT on deep_buffer; coerce before opening direct_pcm.
+        static const audio_format_t kDseeDirectFormats[] = {
+                AUDIO_FORMAT_PCM_32_BIT,
+                AUDIO_FORMAT_PCM_8_24_BIT,
+                AUDIO_FORMAT_PCM_16_BIT,
+        };
+        const audio_format_t requestedFormat = openConfig.format;
+        if (audio_is_linear_pcm(requestedFormat)) {
+            profile = lookupDirectProfile(requestedFormat);
+        }
+        if (profile == nullptr) {
+            for (audio_format_t fmt : kDseeDirectFormats) {
+                if (fmt == requestedFormat) {
+                    continue;
+                }
+                profile = lookupDirectProfile(fmt);
+                if (profile != nullptr) {
+                    ALOGI("%s DSEE direct_pcm format %#x -> %#x", __func__,
+                          requestedFormat, fmt);
+                    openConfig.format = fmt;
+                    break;
+                }
+            }
+        }
+    } else {
+        profile = lookupDirectProfile(openConfig.format);
     }
 
     if (profile == nullptr) {
+        if (stream == AUDIO_STREAM_MUSIC && sonyUsesDseeRouting(mpClientInterface)) {
+            ALOGW("%s DSEE routing: no direct_pcm profile sr=%u fmt=%#x ch=%#x flags=%#x",
+                  __func__, openConfig.sample_rate, openConfig.format, openConfig.channel_mask,
+                  flags);
+        }
         return NAME_NOT_FOUND;
     }
 
@@ -1766,9 +1819,9 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
         if (!desc->isDuplicated() && (profile == desc->mProfile)) {
             // reuse direct output if currently open by the same client
             // and configured with same parameters
-            if ((config->sample_rate == desc->getSamplingRate()) &&
-                (config->format == desc->getFormat()) &&
-                (config->channel_mask == desc->getChannelMask()) &&
+            if ((openConfig.sample_rate == desc->getSamplingRate()) &&
+                (openConfig.format == desc->getFormat()) &&
+                (openConfig.channel_mask == desc->getChannelMask()) &&
                 (session == desc->mDirectClientSession)) {
                 desc->mDirectOpenCount++;
                 ALOGI("%s reusing direct output %d for session %d", __func__,
@@ -1814,29 +1867,32 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
     releaseMsdOutputPatches(devices);
 
     status_t status =
-            outputDesc->open(config, nullptr /* mixerConfig */, devices, stream, &flags, output,
-                             attributes);
+            outputDesc->open(&openConfig, nullptr /* mixerConfig */, devices, stream, &flags,
+                             output, attributes);
 
     // only accept an output with the requested parameters, unless the format can be IEC61937
     // encapsulated and opened by AudioFlinger as wrapped IEC61937.
-    const bool ignoreRequestedParametersCheck = audio_is_iec61937_compatible(config->format)
+    const bool ignoreRequestedParametersCheck = audio_is_iec61937_compatible(openConfig.format)
             && (flags & AUDIO_OUTPUT_FLAG_IEC958_NONAUDIO)
             && audio_has_proportional_frames(outputDesc->getFormat());
     if (status != NO_ERROR ||
         (!ignoreRequestedParametersCheck &&
-        ((config->sample_rate != 0 && config->sample_rate != outputDesc->getSamplingRate()) ||
-         (config->format != AUDIO_FORMAT_DEFAULT && config->format != outputDesc->getFormat()) ||
-         (config->channel_mask != 0 && config->channel_mask != outputDesc->getChannelMask())))) {
+        ((openConfig.sample_rate != 0 &&
+          openConfig.sample_rate != outputDesc->getSamplingRate()) ||
+         (openConfig.format != AUDIO_FORMAT_DEFAULT &&
+          openConfig.format != outputDesc->getFormat()) ||
+         (openConfig.channel_mask != 0 &&
+          openConfig.channel_mask != outputDesc->getChannelMask())))) {
         ALOGV("%s failed opening direct output: output %d sample rate %d %d,"
-                "format %d %d, channel mask %04x %04x", __func__, *output, config->sample_rate,
-                outputDesc->getSamplingRate(), config->format, outputDesc->getFormat(),
-                config->channel_mask, outputDesc->getChannelMask());
+                "format %d %d, channel mask %04x %04x", __func__, *output,
+                openConfig.sample_rate, outputDesc->getSamplingRate(), openConfig.format,
+                outputDesc->getFormat(), openConfig.channel_mask, outputDesc->getChannelMask());
         if (*output != AUDIO_IO_HANDLE_NONE) {
             outputDesc->close();
         }
         // fall back to mixer output if possible when the direct output could not be open
-        if (audio_is_linear_pcm(config->format) &&
-                config->sample_rate  <= SAMPLE_RATE_HZ_MAX) {
+        if (audio_is_linear_pcm(openConfig.format) &&
+                openConfig.sample_rate  <= SAMPLE_RATE_HZ_MAX) {
             return NAME_NOT_FOUND;
         }
         *output = AUDIO_IO_HANDLE_NONE;
@@ -1897,6 +1953,8 @@ audio_io_handle_t AudioPolicyManager::getOutputForDevices(
         // use DEEP_BUFFER as default output for music stream type
         *flags = (audio_output_flags_t)AUDIO_OUTPUT_FLAG_DEEP_BUFFER;
     }
+    sonyDolbyAdjustOutputFlags(mpClientInterface, stream, flags);
+    sony360RaAdjustOutputFlags(mpClientInterface, stream, config, flags);
     if (stream == AUDIO_STREAM_TTS) {
         *flags = AUDIO_OUTPUT_FLAG_TTS;
     } else if (stream == AUDIO_STREAM_VOICE_CALL &&
@@ -2479,6 +2537,14 @@ status_t AudioPolicyManager::startOutput(
     }
     sp<TrackClientDescriptor> client = outputDesc->getClient(portId);
 
+    if (client->stream() == AUDIO_STREAM_MUSIC &&
+            !sonyMusicOutputMatchesRouting(mpClientInterface, outputDesc->mFlags)) {
+        ALOGI("%s: music io=%d flags=0x%x mismatch dolby/dsee routing, invalidate port %d",
+              __func__, outputDesc->mIoHandle, outputDesc->mFlags, portId);
+        mpClientInterface->invalidateTracks({portId});
+        return DEAD_OBJECT;
+    }
+
     ALOGV("startOutput() output %d, stream %d, session %d",
           outputDesc->mIoHandle, client->stream(), client->session());
 
@@ -2580,6 +2646,12 @@ status_t AudioPolicyManager::startOutput(
     }
 
     if (status == NO_ERROR) {
+        if (client->stream() == AUDIO_STREAM_MUSIC) {
+            sonyNotifyUpmixPlayingPkg(mpClientInterface, outputDesc->mIoHandle, client->uid());
+            sonyNotifyPlayingPkgUid(mpClientInterface, outputDesc->mIoHandle, client->uid());
+            sonyUpdate360RaContentsForClient(mpClientInterface, client->stream(),
+                                             client->config().channel_mask, true);
+        }
         if (outputDesc->mPreferredAttrInfo != nullptr &&
                 outputDesc->isBitPerfect()) {
             // A new client is started on bit-perfect output, update all clients internal mute.
@@ -2694,6 +2766,10 @@ status_t AudioPolicyManager::startSource(const sp<SwAudioOutputDescriptor>& outp
         }
     }
 
+    // Khong chuyen DAP (OUTPUT_MIX) sang haptic mixPort: Settings SoundPicker
+    // recreate MediaPlayer moi lan xoay → moveEffectChain DAP qua lai gay lag.
+    // Can bang L/R ringtone = HAL deep-buffer path (fix-haptic-audio-deep-buffer-balance),
+    // khong phu thuoc DAP tren AudioOut_1D.
     if (followsSameRouting(clientUid, clientAttr, clientUid,
                            attributes_initializer(AUDIO_USAGE_MEDIA))) {
         selectOutputForMusicEffects();
@@ -2908,6 +2984,20 @@ status_t AudioPolicyManager::stopOutput(audio_port_handle_t portId)
     status_t status = stopSource(outputDesc, client, outputDesc->latency() * 2);
 
     if (status == NO_ERROR ) {
+        if (client->stream() == AUDIO_STREAM_MUSIC) {
+            sonyUpdate360RaContentsForClient(mpClientInterface, client->stream(),
+                                             client->config().channel_mask, false);
+            bool hasOtherMusic = false;
+            for (const auto& other : outputDesc->getClientIterable()) {
+                if (other->portId() != portId && other->stream() == AUDIO_STREAM_MUSIC) {
+                    hasOtherMusic = true;
+                    break;
+                }
+            }
+            if (!hasOtherMusic) {
+                sonyNotifyPlayingPkgUid(mpClientInterface, outputDesc->mIoHandle, 0);
+            }
+        }
         outputDesc->stop();
     } else {
         return status;
@@ -4196,9 +4286,11 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
     //    AudioFlinger will invalidate the track and the offloaded output
     //    will be closed causing the effect to be moved to a PCM output.
     // 2: Spatializer output if the stereo spatializer feature enabled
-    // 3: A deep buffer output
-    // 4: The primary output
-    // 5: the first output in the list
+    // 3: Deep buffer with active MUSIC (keep DAP on music path)
+    // 4: A deep buffer output (idle) — KHONG chon haptic mixPort: tranh
+    //    moveEffectChain DAP moi lan Settings ringtone preview recreate (xoay).
+    // 5: The primary output
+    // 6: the first output in the list
 
     DeviceVector devices = mEngine->getOutputDevicesForAttributes(
             attributes_initializer(AUDIO_USAGE_MEDIA), 0 /* uid */ , nullptr, false /*fromCache*/);
@@ -4215,10 +4307,15 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
         audio_io_handle_t outputOffloaded = AUDIO_IO_HANDLE_NONE;
         audio_io_handle_t outputSpatializer = AUDIO_IO_HANDLE_NONE;
         audio_io_handle_t outputDeepBuffer = AUDIO_IO_HANDLE_NONE;
+        audio_io_handle_t outputDeepBufferMusicActive = AUDIO_IO_HANDLE_NONE;
         audio_io_handle_t outputPrimary = AUDIO_IO_HANDLE_NONE;
 
         for (audio_io_handle_t outputLoop : outputs) {
             sp<SwAudioOutputDescriptor> desc = mOutputs.valueFor(outputLoop);
+            // Bo qua haptic mixPort — DAP o lai deep_buffer music.
+            if ((desc->getChannelMask() & AUDIO_CHANNEL_HAPTIC_ALL) != AUDIO_CHANNEL_NONE) {
+                continue;
+            }
             if (activeOnly && !desc->isActive(toVolumeSource(AUDIO_STREAM_MUSIC))) {
                 continue;
             }
@@ -4234,6 +4331,9 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
             }
             if ((desc->mFlags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER) != 0) {
                 outputDeepBuffer = outputLoop;
+                if (desc->isActive(toVolumeSource(AUDIO_STREAM_MUSIC))) {
+                    outputDeepBufferMusicActive = outputLoop;
+                }
             }
             if ((desc->mFlags & AUDIO_OUTPUT_FLAG_PRIMARY) != 0) {
                 outputPrimary = outputLoop;
@@ -4243,12 +4343,24 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
             output = outputOffloaded;
         } else if (outputSpatializer != AUDIO_IO_HANDLE_NONE) {
             output = outputSpatializer;
+        } else if (outputDeepBufferMusicActive != AUDIO_IO_HANDLE_NONE) {
+            output = outputDeepBufferMusicActive;
         } else if (outputDeepBuffer != AUDIO_IO_HANDLE_NONE) {
             output = outputDeepBuffer;
         } else if (outputPrimary != AUDIO_IO_HANDLE_NONE) {
             output = outputPrimary;
         } else {
-            output = *outputs.begin();
+            // Tranh chon haptic mixPort lam fallback (DAP thrash khi ringtone preview).
+            for (audio_io_handle_t outputLoop : outputs) {
+                sp<SwAudioOutputDescriptor> desc = mOutputs.valueFor(outputLoop);
+                if ((desc->getChannelMask() & AUDIO_CHANNEL_HAPTIC_ALL) == AUDIO_CHANNEL_NONE) {
+                    output = outputLoop;
+                    break;
+                }
+            }
+            if (output == AUDIO_IO_HANDLE_NONE) {
+                output = *outputs.begin();
+            }
         }
         activeOnly = false;
     }
@@ -5236,6 +5348,29 @@ bool AudioPolicyManager::isOffloadPossible(const audio_offload_info_t &offloadIn
                                            bool durationIgnored) {
     if (mMasterMono) {
         return false; // no offloading if mono is set.
+    }
+
+    if (offloadInfo.stream_type == AUDIO_STREAM_MUSIC &&
+            sonyUsesDolbyRouting(mpClientInterface) &&
+            !sonyUsesDseeRouting(mpClientInterface)) {
+        ALOGV("%s: offload disabled because Dolby mixer routing is active", __func__);
+        return false;
+    }
+
+    if (sonyDseeBlocksOffload(mpClientInterface, offloadInfo.stream_type)) {
+        ALOGV("%s: offload disabled because DSEE-HX is enabled", __func__);
+        return false;
+    }
+
+    audio_config_t config = {
+            .sample_rate = offloadInfo.sample_rate,
+            .channel_mask = offloadInfo.channel_mask,
+            .format = offloadInfo.format,
+    };
+    if (sonyCheckUpmixIsApplicable(mpClientInterface, offloadInfo.stream_type, &config,
+                                   AUDIO_OUTPUT_FLAG_NONE)) {
+        ALOGV("%s: Upmix is allowed", __func__);
+        return true;
     }
 
     // Check if offload has been disabled
@@ -8818,6 +8953,10 @@ bool AudioPolicyManager::shouldBeSpatialized(const audio_attributes_t *attr,
                                              const audio_output_flags_t flags,
                                              audio_session_t session,
                                              const sp<PreferredMixerAttributesInfo>& mixConfInfo) {
+    // Native 360RA (13ch mhm1/mha1): stock uses deep-buffer mixer, not AOSP spatializer thread.
+    if (config != nullptr && sony360RaEnabled() && sonyIs360RaChannelMask(config->channel_mask)) {
+        return false;
+    }
     if (mSpatializerOutput != nullptr && canBeSpatializedInt(attr, config, devices)
             && ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_DIRECT)) == 0)
             && checkHapticCompatibilityOnSpatializerOutput(config, session)
@@ -10036,6 +10175,36 @@ PortHandleVector AudioPolicyManager::getClientsForStream(
         clients.insert(clients.end(), clientsForStream.begin(), clientsForStream.end());
     }
     return clients;
+}
+
+void AudioPolicyManager::sonyInvalidateAllMusicTracks() {
+    const bool dolbyOn = sonyDolbyEnabled(mpClientInterface);
+    const bool dseeOn = sonyDseeHxEnabled(mpClientInterface);
+    ALOGI("%s: dolby=%d dsee=%d", __func__, dolbyOn ? 1 : 0, dseeOn ? 1 : 0);
+    invalidateStreams({AUDIO_STREAM_MUSIC});
+}
+
+void AudioPolicyManager::sonyInvalidateMismatchedMusicTracks() {
+    const bool dolbyOn = sonyDolbyEnabled(mpClientInterface);
+    const bool dseeOn = sonyDseeHxEnabled(mpClientInterface);
+    PortHandleVector clientsToInvalidate;
+    for (size_t i = 0; i < mOutputs.size(); i++) {
+        const sp<SwAudioOutputDescriptor>& outputDesc = mOutputs[i];
+        if (sonyMusicOutputMatchesRouting(mpClientInterface, outputDesc->mFlags)) {
+            continue;
+        }
+        for (const sp<TrackClientDescriptor>& client : outputDesc->getClientIterable()) {
+            if (client->stream() == AUDIO_STREAM_MUSIC && client->active()) {
+                clientsToInvalidate.push_back(client->portId());
+            }
+        }
+    }
+    if (clientsToInvalidate.empty()) {
+        return;
+    }
+    ALOGI("%s: invalidating %zu music track(s) dolby=%d dsee=%d routing mismatch",
+          __func__, clientsToInvalidate.size(), dolbyOn ? 1 : 0, dseeOn ? 1 : 0);
+    mpClientInterface->invalidateTracks(clientsToInvalidate);
 }
 
 void AudioPolicyManager::invalidateStreams(StreamTypeVector streams) const {

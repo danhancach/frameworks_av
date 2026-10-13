@@ -341,6 +341,19 @@ const IPermissionProvider& AudioPolicyService::getPermissionProvider() const {
     return *mPermissionController;
 }
 
+void AudioPolicyService::invalidateMusicStreamsForSonyRouting(bool invalidateAll) {
+    audio_utils::lock_guard _l(mMutex);
+    if (mAudioPolicyManager == nullptr) {
+        return;
+    }
+    auto* apm = static_cast<AudioPolicyManager*>(mAudioPolicyManager);
+    if (invalidateAll) {
+        apm->sonyInvalidateAllMusicTracks();
+    } else {
+        apm->sonyInvalidateMismatchedMusicTracks();
+    }
+}
+
 void AudioPolicyService::onAudioSystemReady() {
     sp<AudioPolicyEffects> audioPolicyEffects;
     {

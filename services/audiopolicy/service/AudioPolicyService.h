@@ -370,6 +370,7 @@ public:
     // -- IAudioPolicyLocal methods
     const IPermissionProvider& getPermissionProvider() const override;
     HardeningOverride getHardeningOverride() const override { return mHardeningOverride.load(); };
+    void invalidateMusicStreamsForSonyRouting(bool invalidateAll = false) override;
 
     // IBinder::DeathRecipient
     virtual     void        binderDied(const wp<IBinder>& who);
