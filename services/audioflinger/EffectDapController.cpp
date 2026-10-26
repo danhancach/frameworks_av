@@ -116,7 +116,19 @@ EffectDapController::EffectDapController() {
                 applyDapParamUpdate_l(params);
             },
             [this](bool dolbyOn) {
-                updateBypassFromDolbyHalState(dolbyOn);
+                {
+                    Mutex::Autolock _l(mLock);
+                    // DMS reports effective processing, which may be OFF while
+                    // DSEE owns the DIRECT route. It is only a startup fallback;
+                    // never overwrite the user's explicit HAL Dolby state when
+                    // the global effect reconnects to a mixer.
+                    if (mDolbyHalStateKnown) {
+                        return;
+                    }
+                    mDolbyHalOn = dolbyOn;
+                    updateBypassFromProperty_l();
+                }
+                runAfterRoutingUpdate();
             });
 }
 
@@ -665,6 +677,7 @@ void EffectDapController::updateBypassFromDolbyHalState(bool dolbyOn) {
     {
         Mutex::Autolock _l(mLock);
         const bool halChanged = (mDolbyHalOn != dolbyOn);
+        mDolbyHalStateKnown = true;
         mDolbyHalOn = dolbyOn;
         if (halChanged) {
             ALOGI("%s() hal dolby=%d", __func__, dolbyOn ? 1 : 0);

@@ -105,6 +105,7 @@ private:
     mutable Mutex mLock;
     bool mBypassed = true;
     bool mDolbyHalOn = false;
+    bool mDolbyHalStateKnown = false;
     bool mDseeHalOn = false;
     bool mEffectiveDolbyRoute = false;
     bool mEffectiveDseeRoute = false;
