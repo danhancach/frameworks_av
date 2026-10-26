@@ -25,6 +25,9 @@
 
 #include "Configuration.h"
 #include "AudioFlinger.h"
+#include "EffectDapController.h"
+#include "SonyRoutingInvalidate.h"
+#include "SonyEffectPriorityApps.h"
 
 #include <afutils/FallibleLockGuard.h>
 #include <afutils/NBAIO_Tee.h>
@@ -38,6 +41,7 @@
 #include <binder/IServiceManager.h>
 #include <binder/Parcel.h>
 #include <cutils/properties.h>
+#include <cstring>
 #include <com_android_media_audio.h>
 #include <com_android_media_audioserver.h>
 #include <media/AidlConversion.h>
@@ -360,6 +364,12 @@ void AudioFlinger::onFirstRef()
                                          mPatchPanel);
 
     ALOGD("%s: TimerQueue %s", __func__, mTimerQueue->ready() ? "ready" : "uninitialized");
+    EffectDapController::create(this);
+}
+
+void AudioFlinger::onAudioFlingerInitComplete()
+{
+    EffectDapController::onAudioFlingerReady();
 }
 
 status_t AudioFlinger::setAudioHalPids(const std::vector<pid_t>& pids) {
@@ -484,6 +494,7 @@ std::optional<media::AudioVibratorInfo> AudioFlinger::getDefaultVibratorInfo_l()
 
 AudioFlinger::~AudioFlinger()
 {
+    EffectDapController::destroy();
     while (!mRecordThreads.empty()) {
         // closeInput_nonvirtual() will remove specified entry from mRecordThreads
         closeInput_nonvirtual(mRecordThreads.begin()->first);
@@ -1745,6 +1756,108 @@ IAfRecordThread* AudioFlinger::getRecordThreadForDevice_l(audio_devices_t device
     return (it != mRecordThreads.end()) ? it->second.get() : nullptr;
 }
 
+namespace {
+
+bool isSonyEffectRoutingParameter(const char* keyValuePairs) {
+    if (keyValuePairs == nullptr) {
+        return false;
+    }
+    return strstr(keyValuePairs, "dsee_hx_state") != nullptr
+            || strstr(keyValuePairs, "dle_ds_state") != nullptr
+            || strstr(keyValuePairs, "dolby_dap_enable") != nullptr
+            || strstr(keyValuePairs, "dolby_enable") != nullptr
+            || strstr(keyValuePairs, "is_dsee_prioritized") != nullptr
+            || strstr(keyValuePairs, "360ra_contents") != nullptr;
+}
+
+bool sonyNeedsFullMusicInvalidate(const char* keyValuePairs) {
+    if (keyValuePairs == nullptr) {
+        return false;
+    }
+    // Stock: invalidate when DSEE routing (DIRECT vs mixer) may change — not on Dolby ON/OFF.
+    return strstr(keyValuePairs, "dsee_hx_state") != nullptr;
+}
+
+bool sonyShouldScheduleMusicInvalidate(const char* keyValuePairs) {
+    if (keyValuePairs == nullptr) {
+        return false;
+    }
+    return strstr(keyValuePairs, "dsee_hx_state") != nullptr
+            || strstr(keyValuePairs, "is_dsee_prioritized") != nullptr;
+}
+
+int sonyInvalidateSleepBeforeUs(const char* keyValuePairs) {
+    if (keyValuePairs == nullptr) {
+        return property_get_int32("vendor.audio.invalidate_sleep_before", 100000);
+    }
+    if (strstr(keyValuePairs, "dsee_hx_state=1") != nullptr) {
+        return property_get_int32("vendor.audio.invalidate_sleep_dsee_on", 50000);
+    }
+    if (strstr(keyValuePairs, "dsee_hx_state=0") != nullptr) {
+        // DIRECT -> mixer teardown is the transition most likely to expose a
+        // stale buffer. Let the old route drain before invalidating tracks.
+        return property_get_int32("vendor.audio.invalidate_sleep_dsee_off", 120000);
+    }
+    return property_get_int32("vendor.audio.invalidate_sleep_before", 100000);
+}
+
+// daxService sets dle_ds_state on HAL; mirror into EffectDapController (cannot rely on
+// persist.audio.dolby.enabled — SELinux denies set on this device).
+void sonyApplyDolbyHalState(const char* keyValuePairs) {
+    if (keyValuePairs == nullptr) {
+        return;
+    }
+    AudioParameter param = AudioParameter(String8(keyValuePairs));
+    String8 str;
+    int value = 0;
+    bool found = false;
+    bool dolbyOn = false;
+    if (param.get(String8("dle_ds_state"), str) == NO_ERROR) {
+        dolbyOn = str == "true" || str == "1";
+        found = true;
+    } else if (param.getInt(String8("dle_ds_state"), value) == NO_ERROR) {
+        dolbyOn = value != 0;
+        found = true;
+    }
+    if (!found) {
+        return;
+    }
+    if (EffectDapController::instance() != nullptr) {
+        EffectDapController::instance()->updateBypassFromDolbyHalState(dolbyOn);
+    }
+}
+
+void sonyApplyDseeHalState(const char* keyValuePairs) {
+    if (keyValuePairs == nullptr) {
+        return;
+    }
+    AudioParameter param = AudioParameter(String8(keyValuePairs));
+    String8 str;
+    int value = 0;
+    bool found = false;
+    bool dseeOn = false;
+    if (param.get(String8("dsee_hx_state"), str) == NO_ERROR) {
+        dseeOn = str == "true" || str == "1";
+        found = true;
+    } else if (param.getInt(String8("dsee_hx_state"), value) == NO_ERROR) {
+        dseeOn = value != 0;
+        found = true;
+    }
+    if (!found) {
+        return;
+    }
+    if (EffectDapController::instance() != nullptr) {
+        EffectDapController::instance()->updateBypassFromDseeHalState(dseeOn);
+    }
+}
+
+void sonyApplySonyRoutingHalState(const char* keyValuePairs) {
+    sonyApplyDolbyHalState(keyValuePairs);
+    sonyApplyDseeHalState(keyValuePairs);
+}
+
+}  // namespace
+
 // Filter reserved keys from setParameters() before forwarding to audio HAL or acting upon.
 // Some keys are used for audio routing and audio path configuration and should be reserved for use
 // by audio policy and audio flinger for functional, privacy and security reasons.
@@ -1805,6 +1918,10 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
     ALOGV("setParameters(): io %d, keyvalue %s, calling pid %d calling uid %d",
             ioHandle, keyValuePairs.c_str(),
             IPCThreadState::self()->getCallingPid(), IPCThreadState::self()->getCallingUid());
+    if (isSonyEffectRoutingParameter(keyValuePairs.c_str())) {
+        ALOGI("setParameters(sony) io=%d uid=%d kv=%s", ioHandle,
+              IPCThreadState::self()->getCallingUid(), keyValuePairs.c_str());
+    }
 
     // check calling permissions
     VALUE_OR_RETURN_CONVERTED(enforceCallingPermission(MODIFY_AUDIO_SETTINGS));
@@ -1816,9 +1933,11 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
 
     // AUDIO_IO_HANDLE_NONE means the parameters are global to the audio hardware interface
     if (ioHandle == AUDIO_IO_HANDLE_NONE) {
+        status_t final_result = NO_INIT;
+        bool sonyRoutingChanged = false;
+        {
         audio_utils::lock_guard _l(mutex());
         // result will remain NO_INIT if no audio device is present
-        status_t final_result = NO_INIT;
         {
             audio_utils::lock_guard lock(hardwareMutex());
             mHardwareStatus = AUDIO_HW_SET_PARAMETER;
@@ -1853,6 +1972,77 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
                 mScreenState = ((mScreenState & ~1) + 2) | isOff;
             }
         }
+        sonyRoutingChanged = isSonyEffectRoutingParameter(filteredKeyValuePairs.c_str());
+        }
+        if (strstr(filteredKeyValuePairs.c_str(), "360ra_upmix_headphone") != nullptr) {
+            AudioParameter upmixParam = AudioParameter(filteredKeyValuePairs);
+            int upmixMode = 0;
+            if (upmixParam.getInt(String8("360ra_upmix_headphone"), upmixMode) == NO_ERROR) {
+                EffectDapController* ctrl = EffectDapController::instance();
+                const int oldMode = ctrl != nullptr ? ctrl->upmixHeadphoneMode() : 0;
+                if (ctrl != nullptr) {
+                    ctrl->onUpmixHeadphoneMode(upmixMode);
+                }
+                if (ctrl != nullptr && oldMode != upmixMode) {
+                    ALOGI("setParameters : schedule music invalidate for upmix mode change: %d -> %d",
+                          oldMode, upmixMode);
+                    scheduleSonyMusicRoutingInvalidate(
+                            this, false,
+                            property_get_int32("vendor.audio.invalidate_sleep_before", 100000));
+                }
+            }
+        }
+        if (strstr(filteredKeyValuePairs.c_str(), "360ra_contents") != nullptr) {
+            AudioParameter contentsParam = AudioParameter(filteredKeyValuePairs);
+            int contents = 0;
+            if (contentsParam.getInt(String8("360ra_contents"), contents) == NO_ERROR) {
+                if (EffectDapController* ctrl = EffectDapController::instance()) {
+                    ctrl->on360RaContents(contents != 0);
+                }
+            }
+        }
+        if (strstr(filteredKeyValuePairs.c_str(), "chk_upmix_playing_pkg") != nullptr) {
+            AudioParameter upmixPkgParam = AudioParameter(filteredKeyValuePairs);
+            int pkgUid = 0;
+            String8 pkgName;
+            uid_t uid = static_cast<uid_t>(-1);
+            if (upmixPkgParam.getInt(String8("chk_upmix_playing_pkg_uid"), pkgUid) == NO_ERROR) {
+                uid = static_cast<uid_t>(pkgUid);
+            }
+            if (upmixPkgParam.get(String8("chk_upmix_playing_pkg_name"), pkgName) != NO_ERROR) {
+                pkgName.clear();
+            }
+            if (EffectDapController* ctrl = EffectDapController::instance()) {
+                ctrl->onUpmixPlayingPkg(uid, pkgName.c_str());
+            }
+        }
+        if (strstr(filteredKeyValuePairs.c_str(), "somc-prioritized-apps") != nullptr) {
+            AudioParameter somcParam = AudioParameter(filteredKeyValuePairs);
+            String8 prioritized;
+            if (somcParam.get(String8("somc-prioritized-apps"), prioritized) == NO_ERROR) {
+                if (EffectDapController* ctrl = EffectDapController::instance()) {
+                    ctrl->onSomcPrioritizedApps(prioritized.c_str());
+                }
+            }
+        }
+        if (strstr(filteredKeyValuePairs.c_str(), "somc-excluded-apps") != nullptr) {
+            AudioParameter somcParam = AudioParameter(filteredKeyValuePairs);
+            String8 excluded;
+            if (somcParam.get(String8("somc-excluded-apps"), excluded) == NO_ERROR) {
+                if (EffectDapController* ctrl = EffectDapController::instance()) {
+                    ctrl->onSomcExcludedApps(excluded.c_str());
+                }
+            }
+        }
+        if (sonyRoutingChanged) {
+            sonyApplySonyRoutingHalState(filteredKeyValuePairs.c_str());
+            if (sonyShouldScheduleMusicInvalidate(filteredKeyValuePairs.c_str())) {
+                ALOGI("%s: Sony effect routing param change, schedule music invalidate", __func__);
+                scheduleSonyMusicRoutingInvalidate(
+                        this, sonyNeedsFullMusicInvalidate(filteredKeyValuePairs.c_str()),
+                        sonyInvalidateSleepBeforeUs(filteredKeyValuePairs.c_str()));
+            }
+        }
         return final_result;
     }
 
@@ -1879,11 +2069,25 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
     }
     if (thread != 0) {
         status_t result = thread->setParameters(filteredKeyValuePairs);
+        if (isSonyEffectRoutingParameter(filteredKeyValuePairs.c_str())) {
+            sonyApplySonyRoutingHalState(filteredKeyValuePairs.c_str());
+            if (sonyShouldScheduleMusicInvalidate(filteredKeyValuePairs.c_str())) {
+                ALOGI("%s: Sony effect routing param on io %d, schedule music invalidate", __func__,
+                      ioHandle);
+                scheduleSonyMusicRoutingInvalidate(
+                        this, sonyNeedsFullMusicInvalidate(filteredKeyValuePairs.c_str()),
+                        sonyInvalidateSleepBeforeUs(filteredKeyValuePairs.c_str()));
+            }
+        }
         audio_utils::lock_guard _l(mutex());
         forwardParametersToDownstreamPatches_l(thread->id(), filteredKeyValuePairs);
         return result;
     }
     return BAD_VALUE;
+}
+
+String8 AudioFlinger::querySonyHalParameters(const String8& keys) const {
+    return getParameters(AUDIO_IO_HANDLE_NONE, keys);
 }
 
 String8 AudioFlinger::getParameters(audio_io_handle_t ioHandle, const String8& keys) const
@@ -1905,7 +2109,7 @@ String8 AudioFlinger::getParameters(audio_io_handle_t ioHandle, const String8& k
             mHardwareStatus = AUDIO_HW_IDLE;
             if (result == OK) out_s8 += s;
         }
-        return out_s8;
+        return sonySupplementEffectPriorityGetParameters(keys, out_s8);
     }
 
     IAfThreadBase* thread = checkPlaybackThread_l(ioHandle);
@@ -2256,6 +2460,28 @@ media::IAudioPolicyService::HardeningOverride AudioFlinger::getHardeningOverride
     // This is inited as part of service construction, prior to binder registration,
     // so it should always be non-null.
     return mAudioPolicyServiceLocal.load()->getHardeningOverride();
+}
+
+void AudioFlinger::invalidateMusicStreamsForSonyRouting(bool invalidateAll) {
+    const sp<media::IAudioPolicyServiceLocal> aps = mAudioPolicyServiceLocal.load();
+    if (aps != nullptr) {
+        aps->invalidateMusicStreamsForSonyRouting(invalidateAll);
+    }
+}
+
+void AudioFlinger::invalidateMusicTracksOnAllPlaybackThreads() {
+    std::vector<std::pair<audio_io_handle_t, sp<IAfPlaybackThread>>> threads;
+    {
+        audio_utils::lock_guard _l(mutex());
+        for (const auto& [io, thread] : mPlaybackThreads) {
+            threads.emplace_back(io, thread);
+        }
+    }
+    for (const auto& [io, thread] : threads) {
+        if (thread->invalidateMusicTracks()) {
+            ALOGI("%s: invalidated music tracks on playback thread io=%d", __func__, io);
+        }
+    }
 }
 
 // removeClient_l() must be called with AudioFlinger::clientMutex() held
@@ -4517,6 +4743,11 @@ status_t AudioFlinger::createEffect(const media::CreateEffectRequest& request,
             if (chain != 0) {
                 audio_utils::lock_guard _l2(thread->mutex());
                 thread->addEffectChain_l(chain);
+                if (sessionId == AUDIO_SESSION_OUTPUT_MIX &&
+                        EffectDapController::instance() != nullptr) {
+                    EffectDapController::instance()->onGlobalMixChainAttached(
+                            thread->asIAfPlaybackThread(), chain);
+                }
             }
         }
 
@@ -4660,6 +4891,9 @@ sp<IAfEffectHandle> AudioFlinger::createOrphanEffect_l(
             *enabled = (int)effect->isEnabled();
         }
         putOrphanEffectChain_l(chain);
+        if (EffectDapController::instance() != nullptr) {
+            EffectDapController::instance()->effectCreated(effect, nullptr);
+        }
     }
     *status = lStatus;
     return handle;
@@ -4872,6 +5106,16 @@ status_t AudioFlinger::moveEffectChain_ll(audio_session_t sessionId,
                 __func__, sessionId, (srcThread != nullptr ? "srcThread" : "srcChain"),
                 (srcThread != nullptr ? (void*) srcThread : (void*) srcChain), dstThread,
                 removed.size(), started);
+        // Cap nhat EffectDapController khi OUTPUT_MIX (DAP) chuyen sang thread moi
+        // (vd. haptic mixPort) de pregain/bypass van dung playback thread.
+        if (status == NO_ERROR && sessionId == AUDIO_SESSION_OUTPUT_MIX &&
+                dstChain != nullptr && EffectDapController::instance() != nullptr) {
+            const sp<IAfPlaybackThread> playback = dstThread->asIAfPlaybackThread();
+            if (playback != nullptr) {
+                EffectDapController::instance()->onGlobalMixChainAttached(
+                        playback, dstChain);
+            }
+        }
     }
     return status;
 }

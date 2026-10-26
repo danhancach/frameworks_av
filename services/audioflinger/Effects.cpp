@@ -21,6 +21,9 @@
 
 #include "Effects.h"
 
+#include "EffectDapController.h"
+#include "dolby_debug.h"
+
 #include "Client.h"
 #include "EffectConfiguration.h"
 
@@ -194,6 +197,10 @@ void EffectBase::setSuspended(bool suspended)
 {
     audio_utils::lock_guard _l(mutex());
     mSuspended = suspended;
+    if (EffectDapController::instance() != nullptr) {
+        EffectDapController::instance()->effectSuspended(
+                sp<IAfEffectBase>::fromExisting(this), suspended);
+    }
 }
 
 bool EffectBase::suspended() const
@@ -712,6 +719,27 @@ void EffectModule::process()
 
     if (isProcessEnabled()) {
         int ret;
+        if ((isDapEffectModule() || isUpmixEffectModule()) && mFadeState == FADE_STATE_SKIPPED) {
+            if (dolbyDebugEnabled()) {
+                static uint32_t sSkipLogCounter = 0;
+                if (++sSkipLogCounter % 500 == 1) {
+                    ALOGI("EffectModule::process DAP hard-skip (passthrough PCM)");
+                }
+            }
+            copyInputToOutput();
+            return;
+        }
+
+        const bool isRampingSonyEffect = (isDapEffectModule() || isUpmixEffectModule()) &&
+                (mFadeState == FADE_STATE_RAMPING_TO_SKIP || mFadeState == FADE_STATE_RAMPING_FROM_SKIP) &&
+                safeInputOutputSampleCount > 0;
+        if (isRampingSonyEffect) {
+            if (mDryPcmCopy.size() < safeInputOutputSampleCount) {
+                mDryPcmCopy.resize(safeInputOutputSampleCount);
+            }
+            memcpy(mDryPcmCopy.data(), mConfig.inputCfg.buffer.f32,
+                   safeInputOutputSampleCount * sizeof(float));
+        }
         if (isProcessImplemented()) {
             if (auxType) {
                 // We overwrite the aux input buffer here and clear after processing.
@@ -786,6 +814,58 @@ void EffectModule::process()
                         mOutBuffer->audioBuffer()->f32, mOutChannelCountRequested,
                         sizeof(float),
                         sizeof(float) * outChannelCount * mConfig.outputCfg.buffer.frameCount);
+            }
+
+            if (isRampingSonyEffect) {
+                // Thuc hien smooth crossfade giua Dry (mDryPcmCopy) va Wet (mConfig.outputCfg.buffer.f32)
+                const uint32_t frameCount = std::min(mConfig.inputCfg.buffer.frameCount,
+                                                    mConfig.outputCfg.buffer.frameCount);
+                const uint32_t channels = mOutChannelCountRequested;
+                if (mFadeTotalFrames == 0) {
+                    mFadeTotalFrames = std::max(frameCount, 480u); // ~10ms o 48kHz
+                }
+                float* outPcm = mConfig.outputCfg.buffer.f32;
+                const float* dryPcm = mDryPcmCopy.data();
+
+                for (uint32_t f = 0; f < frameCount; ++f) {
+                    const uint32_t currentFrame = mFadeFrameProgress + f;
+                    float progress = (mFadeTotalFrames > 0)
+                            ? static_cast<float>(currentFrame) / static_cast<float>(mFadeTotalFrames)
+                            : 1.0f;
+                    if (progress > 1.0f) progress = 1.0f;
+
+                    float gainWet = 0.0f;
+                    float gainDry = 0.0f;
+                    if (mFadeState == FADE_STATE_RAMPING_TO_SKIP) {
+                        gainWet = 1.0f - progress;
+                        gainDry = progress;
+                    } else {
+                        gainWet = progress;
+                        gainDry = 1.0f - progress;
+                    }
+
+                    for (uint32_t c = 0; c < channels; ++c) {
+                        const size_t idx = f * channels + c;
+                        if (idx < safeInputOutputSampleCount) {
+                            outPcm[idx] = outPcm[idx] * gainWet + dryPcm[idx] * gainDry;
+                        }
+                    }
+                }
+
+                mFadeFrameProgress += frameCount;
+                if (mFadeFrameProgress >= mFadeTotalFrames) {
+                    if (mFadeState == FADE_STATE_RAMPING_TO_SKIP) {
+                        mFadeState = FADE_STATE_SKIPPED;
+                        ALOGI("%s: Sony effect (%s) ramp to skip complete", __func__,
+                              isDapEffectModule() ? "DAP" : "360 Upmix");
+                    } else {
+                        mFadeState = FADE_STATE_ACTIVE;
+                        ALOGI("%s: Sony effect (%s) ramp to active complete", __func__,
+                              isDapEffectModule() ? "DAP" : "360 Upmix");
+                    }
+                    mFadeFrameProgress = 0;
+                    mFadeTotalFrames = 0;
+                }
             }
         } else {
             data_bypass:
@@ -1556,6 +1636,32 @@ status_t EffectModule::setOffloaded_l(bool offloaded, audio_io_handle_t io)
     return status;
 }
 
+status_t EffectModule::sendOffloadForPregain_l(audio_io_handle_t io)
+{
+    audio_utils::lock_guard _l(mutex());
+    if (mStatus != NO_ERROR) {
+        return mStatus;
+    }
+    if (mEffectInterface == nullptr) {
+        return NO_INIT;
+    }
+    effect_offload_param_t cmd = {};
+    cmd.isOffload = 0;
+    cmd.ioHandle = io;
+    status_t cmdStatus = NO_ERROR;
+    uint32_t size = sizeof(status_t);
+    status_t status = mEffectInterface->command(EFFECT_CMD_OFFLOAD,
+                                                sizeof(effect_offload_param_t),
+                                                &cmd,
+                                                &size,
+                                                &cmdStatus);
+    if (status == NO_ERROR) {
+        status = cmdStatus;
+    }
+    ALOGV("%s() io=%d status=%d", __func__, io, status);
+    return status;
+}
+
 bool EffectModule::isOffloaded_l() const
 {
     audio_utils::lock_guard _l(mutex());
@@ -1761,6 +1867,18 @@ void EffectModule::dump(int fd, const Vector<String16>& args) const {
             dumpInOutBuffer(true /* isInput */, mInConversionBuffer).c_str(),
             dumpInOutBuffer(false /* isInput */, mOutBuffer).c_str(),
             dumpInOutBuffer(false /* isInput */, mOutConversionBuffer).c_str());
+
+    if (isDapEffectModule() || isUpmixEffectModule()) {
+        const char* fadeStateStr = "UNKNOWN";
+        switch (mFadeState) {
+            case FADE_STATE_ACTIVE: fadeStateStr = "ACTIVE"; break;
+            case FADE_STATE_RAMPING_TO_SKIP: fadeStateStr = "RAMPING_TO_SKIP"; break;
+            case FADE_STATE_SKIPPED: fadeStateStr = "SKIPPED"; break;
+            case FADE_STATE_RAMPING_FROM_SKIP: fadeStateStr = "RAMPING_FROM_SKIP"; break;
+        }
+        result.appendFormat("\t\t- skipEffectProcess: %s (fadeState: %s)\n",
+                mSkipEffectProcess ? "skip" : "not skip", fadeStateStr);
+    }
 
     write(fd, result.c_str(), result.length());
 
@@ -2616,6 +2734,9 @@ size_t EffectChain::removeEffect(const sp<IAfEffectModule>& effect,
                 mEffects[i]->stop_l();
             }
             if (release) {
+                if (EffectDapController::instance() != nullptr) {
+                    EffectDapController::instance()->effectReleased(effect);
+                }
                 mEffects[i]->release_l("EffectChain::removeEffect");
             }
             // Skip operation when no thread attached (could lead to sigfpe as framecount is 0...)
@@ -2986,6 +3107,52 @@ static const effect_uuid_t SL_IID_DAP_OFFLOAD_ =
 { 0xfa81dbde, 0x588b, 0x11ed, 0x9b6a, {0x02, 0x42, 0xac, 0x12, 0x00, 0x02} };
 const effect_uuid_t * const SL_IID_DAP_OFFLOAD = &SL_IID_DAP_OFFLOAD_;
 
+bool EffectModule::isDapEffectModule() const {
+    return memcmp(&mDescriptor.type, SL_IID_DAP, sizeof(effect_uuid_t)) == 0
+            || memcmp(&mDescriptor.type, SL_IID_DAP_SW, sizeof(effect_uuid_t)) == 0
+            || memcmp(&mDescriptor.type, SL_IID_DAP_OFFLOAD, sizeof(effect_uuid_t)) == 0
+            || memcmp(&mDescriptor.uuid, SL_IID_DAP_SW, sizeof(effect_uuid_t)) == 0;
+}
+
+// Sony 360 Upmix
+static const effect_uuid_t kUpmixUuid = {
+    0xeced456e, 0xa166, 0xfcf1, 0x5c7b, {0x44, 0xa2, 0x70, 0x1d, 0xaa, 0x1c}};
+
+bool EffectModule::isUpmixEffectModule() const {
+    return memcmp(&mDescriptor.uuid, &kUpmixUuid, sizeof(effect_uuid_t)) == 0
+            || memcmp(&mDescriptor.type, &kUpmixUuid, sizeof(effect_uuid_t)) == 0;
+}
+
+void EffectModule::setSkipEffectProcess(bool skip) {
+    if (mSkipEffectProcess == skip) {
+        return;
+    }
+    mSkipEffectProcess = skip;
+
+    if (isDapEffectModule() || isUpmixEffectModule()) {
+        // Tren global session 0 activeTrackCnt luon bang 0, can tinh isPlaying theo session 0
+        const bool isGlobal = audio_is_global_session(sessionId());
+        const bool isPlaying = isProcessEnabled() &&
+                (isGlobal || (getCallback() != nullptr && getCallback()->activeTrackCnt() > 0));
+        if (!isPlaying) {
+            mFadeState = skip ? FADE_STATE_SKIPPED : FADE_STATE_ACTIVE;
+            mFadeFrameProgress = 0;
+            mFadeTotalFrames = 0;
+            return;
+        }
+
+        if (skip) {
+            mFadeState = FADE_STATE_RAMPING_TO_SKIP;
+            mFadeFrameProgress = 0;
+            mFadeTotalFrames = 0;
+        } else {
+            mFadeState = FADE_STATE_RAMPING_FROM_SKIP;
+            mFadeFrameProgress = 0;
+            mFadeTotalFrames = 0;
+        }
+    }
+}
+
 // ViperFx
 static const effect_uuid_t SL_V4A_RE_ = // 90380da3-8536-4744-a6a3-5731970e640f
 { 0x90380da3, 0x8536, 0x4744, 0xa6a3, {0x57, 0x31, 0x97, 0x0e, 0x64, 0x0f} };
@@ -3020,6 +3187,8 @@ bool EffectChain::isEffectEligibleForSuspend(const effect_descriptor_t& desc)
           (memcmp(&desc.type, SL_IID_DAP_OFFLOAD, sizeof(effect_uuid_t)) == 0) ||
           (memcmp(&desc.type, SL_V4A_RE, sizeof(effect_uuid_t)) == 0) ||
           (memcmp(&desc.type, SL_AXFX, sizeof(effect_uuid_t)) == 0) ||
+          (memcmp(&desc.type, &kUpmixUuid, sizeof(effect_uuid_t)) == 0) ||
+          (memcmp(&desc.uuid, &kUpmixUuid, sizeof(effect_uuid_t)) == 0) ||
           (memcmp(&desc.type, SL_IID_DYNAMICSPROCESSING, sizeof(effect_uuid_t)) == 0)))) {
         return false;
     }
@@ -3413,7 +3582,11 @@ void EffectChain::EffectCallback::checkSuspendOnEffectEnabled(const sp<IAfEffect
     if (t == nullptr) {
         return;
     }
-    t->checkSuspendOnEffectEnabled(enabled, effect->sessionId(), threadLocked);
+    // Volume listener la listener noi bo cua Dolby/Sony khong phai effect am thanh,
+    // khong suspend session 0 khi listener duoc bat tren session client
+    if (!EffectDapController::isDlbVolumeListenerEffect(effect)) {
+        t->checkSuspendOnEffectEnabled(enabled, effect->sessionId(), threadLocked);
+    }
 
     sp<IAfEffectChain> c = chain().promote();
     if (c == nullptr) {
@@ -3923,6 +4096,30 @@ void DeviceEffectProxy::ProxyCallback::onEffectDisable(
         return;
     }
     effect->stop_l();
+}
+
+void restartGlobalDapEffectForPregain(const sp<IAfEffectModule>& effect,
+                                      const sp<IAfEffectChain>& mixChain,
+                                      const sp<IAfPlaybackThread>& hostThread) {
+    if (effect == nullptr || mixChain == nullptr || hostThread == nullptr) {
+        return;
+    }
+    // Read thread state while caller holds PlaybackThread::mutex().
+    const AudioDeviceTypeAddrVector devices = hostThread->outDeviceTypeAddrs();
+    const audio_io_handle_t io = hostThread->id();
+
+    EffectModule* module = static_cast<EffectModule*>(effect.get());
+    audio_utils::lock_guard chainLock(mixChain->mutex());
+    // Stock: DISABLE → OFFLOAD(track io) → SET_CONFIG → SET_DEVICE → SET_CONFIG → ENABLE.
+    // DAP descriptor lacks EFFECT_FLAG_OFFLOAD_SUPPORTED so setOffloaded_l() skips OFFLOAD;
+    // vendor libswdap needs OFFLOAD to bind global DAP for PregainSynchronizer.
+    module->stop_l();
+    module->sendOffloadForPregain_l(io);
+    module->configure_l();
+    module->setDevices(devices);
+    module->configure_l();
+    module->start_l();
+    ALOGV("%s() DAP preg prep on track io=%d", __func__, io);
 }
 
 } // namespace android

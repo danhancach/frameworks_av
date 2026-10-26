@@ -226,6 +226,8 @@ public:
 
     status_t setOffloaded_l(bool offloaded, audio_io_handle_t io) final
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
+    status_t sendOffloadForPregain_l(audio_io_handle_t io)
+            REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
     bool isOffloaded_l() const final
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
     void addEffectToHal_l() override REQUIRES(audio_utils::EffectChain_Mutex);
@@ -236,6 +238,11 @@ public:
     bool isHapticGenerator() const final;
     bool isSpatializer() const final;
     bool isEffect(const effect_uuid_t &uuid) const;
+
+    void setSkipEffectProcess(bool skip) final;
+    bool skipEffectProcess() const final { return mSkipEffectProcess; }
+    bool isDapEffectModule() const;
+    bool isUpmixEffectModule() const;
 
     status_t setHapticScale_l(int id, os::HapticScale hapticScale) final
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
@@ -292,6 +299,19 @@ private:
     sp<EffectBufferHalInterface> mOutConversionBuffer;
     uint32_t mInChannelCountRequested;
     uint32_t mOutChannelCountRequested;
+
+    enum EffectFadeState {
+        FADE_STATE_ACTIVE = 0,         // Dang xu ly effect binh thuong (100% wet)
+        FADE_STATE_RAMPING_TO_SKIP,    // Dang fade out wet (1.0 -> 0.0), fade in dry (0.0 -> 1.0)
+        FADE_STATE_SKIPPED,            // Da skip hoan toan (100% dry / passthrough)
+        FADE_STATE_RAMPING_FROM_SKIP,  // Dang fade in wet (0.0 -> 1.0), fade out dry (1.0 -> 0.0)
+    };
+
+    bool mSkipEffectProcess = false;
+    EffectFadeState mFadeState = FADE_STATE_ACTIVE;
+    uint32_t mFadeFrameProgress = 0;
+    uint32_t mFadeTotalFrames = 0;
+    std::vector<float> mDryPcmCopy;
 
     template <typename MUTEX>
     class AutoLockReentrant {
@@ -902,5 +922,9 @@ private:
     struct audio_port_config mDevicePort = { .id = AUDIO_PORT_HANDLE_NONE };
     const bool mNotifyFramesProcessed;
 };
+
+void restartGlobalDapEffectForPregain(const sp<IAfEffectModule>& effect,
+                                      const sp<IAfEffectChain>& mixChain,
+                                      const sp<IAfPlaybackThread>& hostThread);
 
 } // namespace android

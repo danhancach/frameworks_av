@@ -82,6 +82,9 @@ public:
         mStartupFinishedTime.store(audio_utils_get_real_time_ns(), std::memory_order_release);
     }
 
+    // Sony EffectDapController: in-process HAL query (getParameters is binder-private).
+    String8 querySonyHalParameters(const String8& keys) const EXCLUDES_AudioFlinger_Mutex;
+
 private:
 
     // ---- begin IAudioFlinger interface
@@ -491,6 +494,10 @@ public:
             mAudioPolicyServiceLocal = std::move(audioPolicyLocal);
         }
     }
+
+    void invalidateMusicStreamsForSonyRouting(bool invalidateAll = false);
+    void invalidateMusicTracksOnAllPlaybackThreads();
+    void onAudioFlingerInitComplete();
 
 private:
                             AudioFlinger() ANDROID_API;

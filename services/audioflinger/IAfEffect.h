@@ -195,6 +195,9 @@ public:
     virtual bool updateState_l()
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex = 0;
 
+    virtual void setSkipEffectProcess(bool skip) = 0;
+    virtual bool skipEffectProcess() const = 0;
+
 private:
     virtual void process() = 0;
     virtual void reset_l() REQUIRES(audio_utils::EffectChain_Mutex) = 0;

@@ -534,7 +534,11 @@ public:
     virtual status_t setAppVolume(const String8& packageName, const float value) = 0;
     virtual status_t setAppMute(const String8& packageName, const bool muted) = 0;
     virtual void listAppVolumes(std::set<media::AppVolume> &container) = 0;
-
+    virtual void resyncActiveTrackEffectVolumes_l() REQUIRES(mutex()) = 0;
+    virtual void prepareDapPregainForTrackThread(const sp<IAfPlaybackThread>& /*trackThread*/)
+            EXCLUDES(mutex()) {}
+    virtual void prepareDapPregainResyncVolumes() EXCLUDES(mutex()) {}
+    virtual bool invalidateMusicTracks() EXCLUDES(mutex()) { return false; }
     // a very large number of suspend() will eventually wraparound, but unlikely
     virtual void suspend() = 0;
     virtual void restore() = 0;
