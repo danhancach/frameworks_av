@@ -56,12 +56,18 @@
 #include <utils/Log.h>
 
 #include "AudioPolicyManager.h"
+
 #include "SonyDolbyAudioPolicy.h"
 #include "Sony360RAudioPolicy.h"
 #include "SpatializerHelper.h"
 #include "TypeConverter.h"
 
 namespace android {
+
+static_assert(AUDIO_DEVICE_OUT_SPEAKER == speaker_portrait_mono::kDeviceOutSpeaker,
+        "speaker device type");
+static_assert(AUDIO_DEVICE_OUT_SPEAKER_SAFE == speaker_portrait_mono::kDeviceOutSpeakerSafe,
+        "speaker safe device type");
 
 namespace audio_flags = android::media::audiopolicy;
 
@@ -1763,8 +1769,20 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
     sp<IOProfile> profile;
 
     auto lookupDirectProfile = [&](audio_format_t fmt) -> sp<IOProfile> {
+        // Offload va MMAP khong tron mono. Chan ca hai tren loa trong khi portrait mono dang bat.
+        // MMAP o tai nghe/BT/USB van mo. getOutputForDevices tra NONE cho co MMAP;
+        // AAudio policy AUTO mo lai duong legacy, policy ALWAYS thi mo that bai.
+        const auto deviceTypes = devices.types();
+        const bool speakerOnly = speaker_portrait_mono::isBuiltinLoudspeakerOnly(
+                deviceTypes.begin(), deviceTypes.end());
+        if (speaker_portrait_mono::shouldRefuseMmapOnSpeaker(
+                mSpeakerPortraitMono, (flags & AUDIO_OUTPUT_FLAG_MMAP_NOIRQ) != 0,
+                speakerOnly)) {
+            return nullptr;
+        }
         if ((flags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0 &&
-                (mEffects.isNonOffloadableEffectEnabled(session) || mMasterMono)) {
+                (mEffects.isNonOffloadableEffectEnabled(session) || mMasterMono
+                        || (mSpeakerPortraitMono && speakerOnly))) {
             return nullptr;
         }
         return getProfileForOutput(
@@ -6773,6 +6791,74 @@ status_t AudioPolicyManager::setMasterMono(bool mono)
     return NO_ERROR;
 }
 
+status_t AudioPolicyManager::setSpeakerPortraitMono(bool mono)
+{
+    if (mSpeakerPortraitMono == mono) {
+        return NO_ERROR;
+    }
+    mSpeakerPortraitMono = mono;
+    // Dong offload va MMAP dang gan loa trong. DIRECT PCM (DSEE) va mixer giu route.
+    // Client mo lai: offload thanh PCM, MMAP thanh legacy neu policy khong phai ALWAYS.
+    if (mSpeakerPortraitMono) {
+        std::vector<audio_io_handle_t> unblended;
+        for (size_t i = 0; i < mOutputs.size(); ++i) {
+            sp<SwAudioOutputDescriptor> desc = mOutputs.valueAt(i);
+            const auto types = desc->devices().types();
+            const bool speakerOnly = speaker_portrait_mono::isBuiltinLoudspeakerOnly(
+                    types.begin(), types.end());
+            const bool offload = (desc->mFlags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0;
+            const bool mmap = (desc->mFlags & AUDIO_OUTPUT_FLAG_MMAP_NOIRQ) != 0;
+            if (speakerOnly && (offload || mmap)) {
+                unblended.push_back(desc->mIoHandle);
+            }
+        }
+        for (const auto& handle : unblended) {
+            closeOutput(handle);
+        }
+    }
+    for (size_t i = 0; i < mOutputs.size(); ++i) {
+        updateMono(mOutputs.keyAt(i));
+    }
+    return NO_ERROR;
+}
+
+void AudioPolicyManager::invalidateOffloadOrMmapMovedToSpeaker_l(
+        const sp<SwAudioOutputDescriptor>& outputDesc, const DeviceVector& previousDevices) {
+    if (outputDesc == nullptr || !mSpeakerPortraitMono
+            || (outputDesc->mFlags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD
+                    | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ)) == 0) {
+        return;
+    }
+    const auto nowTypes = outputDesc->devices().types();
+    const auto prevTypes = previousDevices.types();
+    const bool nowSpeaker = speaker_portrait_mono::isBuiltinLoudspeakerOnly(
+            nowTypes.begin(), nowTypes.end());
+    const bool prevSpeaker = speaker_portrait_mono::isBuiltinLoudspeakerOnly(
+            prevTypes.begin(), prevTypes.end());
+    const bool offload = (outputDesc->mFlags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0;
+    const bool mmap = (outputDesc->mFlags & AUDIO_OUTPUT_FLAG_MMAP_NOIRQ) != 0;
+    if (!speaker_portrait_mono::shouldInvalidateOffloadMovedToSpeaker(
+                    mSpeakerPortraitMono, offload, nowSpeaker, prevSpeaker)
+            && !speaker_portrait_mono::shouldInvalidateMmapMovedToSpeaker(
+                    mSpeakerPortraitMono, mmap, nowSpeaker, prevSpeaker)) {
+        return;
+    }
+    // Khong closeOutput o day: setOutputDevices co the dang nam trong vong lap output.
+    // Client mo lai. Offload va MMAP tren loa trong deu bi tu choi, getOutput tra NONE.
+    PortHandleVector clientsToInvalidate;
+    for (const auto& client : outputDesc->clientsList()) {
+        if (client->isInvalid()) {
+            continue;
+        }
+        clientsToInvalidate.push_back(client->portId());
+    }
+    if (!clientsToInvalidate.empty()) {
+        ALOGI("speaker portrait mono: invalidate %s moved to speaker output %d",
+                mmap ? "mmap" : "offload", outputDesc->mIoHandle);
+        mpClientInterface->invalidateTracks(clientsToInvalidate);
+    }
+}
+
 status_t AudioPolicyManager::getMasterMono(bool *mono)
 {
     *mono = mMasterMono;
@@ -7346,6 +7432,7 @@ AudioPolicyManager::AudioPolicyManager(const sp<const AudioPolicyConfig>& config
     mBeaconMuted(false),
     mTtsOutputAvailable(false),
     mMasterMono(false),
+    mSpeakerPortraitMono(false),
     mMusicEffectOutput(AUDIO_IO_HANDLE_NONE)
 {
 }
@@ -8843,6 +8930,7 @@ uint32_t AudioPolicyManager::setOutputDevices(const char *caller,
                 nullptr /* patchHandle */, requiresMuteCheck, skipMuteDelay);
         muteWaitMs += setOutputDevices(__func__, outputDesc->subOutput2(), devices, force, delayMs,
                 nullptr /* patchHandle */, requiresMuteCheck, skipMuteDelay);
+        updateMono(outputDesc->mIoHandle);
         return muteWaitMs;
     }
 
@@ -8942,6 +9030,10 @@ uint32_t AudioPolicyManager::setOutputDevices(const char *caller,
     }
 
     checkSpatializedClientsReroute(outputDesc, filteredDevices);
+
+    // Route doi: bat/tat mono theo loa trong, khong giu co cu khi sang tai nghe/BT/USB.
+    updateMono(outputDesc->mIoHandle);
+    invalidateOffloadOrMmapMovedToSpeaker_l(outputDesc, prevDevices);
 
     return muteWaitMs;
 }

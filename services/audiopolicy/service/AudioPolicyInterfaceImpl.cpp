@@ -2273,6 +2273,19 @@ Status AudioPolicyService::setMasterMono(bool mono)
     return binderStatusFromStatusT(mAudioPolicyManager->setMasterMono(mono));
 }
 
+Status AudioPolicyService::setSpeakerPortraitMono(bool mono)
+{
+    if (mAudioPolicyManager == NULL) {
+        return binderStatusFromStatusT(NO_INIT);
+    }
+    if (!CHECK_PERM(MODIFY_AUDIO_SETTINGS, IPCThreadState::self()->getCallingUid())) {
+        return binderStatusFromStatusT(PERMISSION_DENIED);
+    }
+    audio_utils::lock_guard _l(mMutex);
+    AutoCallerClear acc;
+    return binderStatusFromStatusT(mAudioPolicyManager->setSpeakerPortraitMono(mono));
+}
+
 Status AudioPolicyService::getMasterMono(bool* _aidl_return)
 {
     if (mAudioPolicyManager == NULL) {

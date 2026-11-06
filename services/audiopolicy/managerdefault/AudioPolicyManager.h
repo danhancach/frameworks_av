@@ -51,6 +51,7 @@
 #include <PreferredMixerAttributesInfo.h>
 #include <SoundTriggerSession.h>
 #include "EngineLibrary.h"
+#include "SpeakerPortraitMono.h"
 #include "TypeConverter.h"
 
 namespace android {
@@ -421,6 +422,8 @@ public:
 
         virtual status_t setMasterMono(bool mono);
         virtual status_t getMasterMono(bool *mono);
+        // Mono rieng cho loa trong khi dang portrait. Khong dung master_mono.
+        virtual status_t setSpeakerPortraitMono(bool mono);
         virtual float    getStreamVolumeDB(
                     audio_stream_type_t stream, int index, audio_devices_t device);
 
@@ -1142,6 +1145,8 @@ protected:
         bool mTtsOutputAvailable;
 
         bool mMasterMono;               // true if we wish to force all outputs to mono
+        // true: ap dung mono chi len output dang gan loa trong (speaker / speaker-safe)
+        bool mSpeakerPortraitMono;
         AudioPolicyMixCollection mPolicyMixes; // list of registered mixes
         audio_io_handle_t mMusicEffectOutput;     // output selected for music effects
 
@@ -1361,9 +1366,23 @@ private:
         void setEngineDeviceConnectionState(const sp<DeviceDescriptor> device,
                                       audio_policy_dev_state_t state);
 
+        // Offload chuyen tu ngoai vao loa trong, hoac MMAP cung duong: invalidate, khong closeOutput.
+        void invalidateOffloadOrMmapMovedToSpeaker_l(const sp<SwAudioOutputDescriptor>& outputDesc,
+                const DeviceVector& previousDevices);
+
         void updateMono(audio_io_handle_t output) {
+            sp<SwAudioOutputDescriptor> desc = mOutputs.valueFor(output);
+            bool speakerOnly = false;
+            if (desc != nullptr) {
+                const auto types = desc->devices().types();
+                speakerOnly = speaker_portrait_mono::isBuiltinLoudspeakerOnly(
+                        types.begin(), types.end());
+            }
+            // Accessibility master mono van ap dung moi output. Co loa portrait chi them loa trong.
+            const bool mono = speaker_portrait_mono::outputShouldMono(
+                    mMasterMono, mSpeakerPortraitMono, speakerOnly);
             AudioParameter param;
-            param.addInt(String8(AudioParameter::keyMonoOutput), (int)mMasterMono);
+            param.addInt(String8(AudioParameter::keyMonoOutput), mono ? 1 : 0);
             mpClientInterface->setParameters(output, param.toString());
         }
 

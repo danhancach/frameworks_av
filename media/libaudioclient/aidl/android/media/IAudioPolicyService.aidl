@@ -565,4 +565,10 @@ interface IAudioPolicyService {
      * Returns if mmap path is preferred for pcm offload playback.
      */
     boolean useMmapForPcmOffload();
+
+    /**
+     * Yeu cau mono chi tren loa may.
+     * Giu nguyen master mono cua Accessibility.
+     */
+    void setSpeakerPortraitMono(boolean mono);
 }

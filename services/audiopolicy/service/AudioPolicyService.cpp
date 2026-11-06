@@ -188,6 +188,10 @@ BINDER_METHOD_ENTRY(getRegisteredPolicyMixes) \
 BINDER_METHOD_ENTRY(getPermissionController) \
 BINDER_METHOD_ENTRY(getMmapPolicyInfos) \
 BINDER_METHOD_ENTRY(getMmapPolicyForDevice) \
+BINDER_METHOD_ENTRY(setHardeningOverride) \
+BINDER_METHOD_ENTRY(getFlushFromFrameSupport) \
+BINDER_METHOD_ENTRY(useMmapForPcmOffload) \
+BINDER_METHOD_ENTRY(setSpeakerPortraitMono) \
                                                      \
 // singleton for Binder Method Statistics for IAudioPolicyService
 static auto& getIAudioPolicyServiceStatistics() {
@@ -1415,6 +1419,7 @@ status_t AudioPolicyService::onTransact(
         case TRANSACTION_registerPolicyMixes:
         case TRANSACTION_updatePolicyMixes:
         case TRANSACTION_setMasterMono:
+        case TRANSACTION_setSpeakerPortraitMono:
         case TRANSACTION_getSurroundFormats:
         case TRANSACTION_getReportedSurroundFormats:
         case TRANSACTION_setSurroundFormatEnabled:

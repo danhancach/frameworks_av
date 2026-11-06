@@ -1872,6 +1872,7 @@ protected:
     mixer_state prepareTracks_l(std::vector<sp<IAfTrackBase>>* tracksToRemove) override
             REQUIRES(mutex(), ThreadBase_ThreadLoop);
     void threadLoop_mix() final REQUIRES(ThreadBase_ThreadLoop);
+    ssize_t threadLoop_write() override REQUIRES(ThreadBase_ThreadLoop);
     void threadLoop_sleepTime() final REQUIRES(ThreadBase_ThreadLoop);
     void threadLoop_exit() override REQUIRES(ThreadBase_ThreadLoop);
     bool shouldStandby_l() final REQUIRES(mutex());
@@ -1894,12 +1895,19 @@ protected:
 
     wp<IAfTrack>               mPreviousTrack;         // used to detect track switch
 
+    std::atomic_bool mDirectMono{false};
+
     // This must be initialized for initial condition of mMasterBalance = 0 (disabled).
     float                   mMasterBalanceLeft = 1.f;
     float                   mMasterBalanceRight = 1.f;
 
 public:
     virtual     bool        hasFastMixer() const { return false; }
+
+    // keyMonoOutput: mixer da tron; DIRECT PCM tron tai day. OFFLOAD khong tron.
+    void setMasterMono_l(bool mono) override REQUIRES(mutex()) {
+        mDirectMono.store(mono);
+    }
 
     virtual int64_t computeWaitTimeNs_l() const override REQUIRES(mutex());
 

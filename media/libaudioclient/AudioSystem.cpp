@@ -2287,6 +2287,12 @@ status_t AudioSystem::setMasterMono(bool mono) {
     return statusTFromBinderStatus(aps->setMasterMono(mono));
 }
 
+status_t AudioSystem::setSpeakerPortraitMono(bool mono) {
+    const sp<IAudioPolicyService> aps = get_audio_policy_service();
+    if (aps == nullptr) return AudioPolicyServiceTraits::getError();
+    return statusTFromBinderStatus(aps->setSpeakerPortraitMono(mono));
+}
+
 status_t AudioSystem::getMasterMono(bool* mono) {
     if (mono == nullptr) {
         return BAD_VALUE;

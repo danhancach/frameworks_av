@@ -584,6 +584,7 @@ public:
 
     static status_t setMasterMono(bool mono);
     static status_t getMasterMono(bool *mono);
+    static status_t setSpeakerPortraitMono(bool mono);
 
     static status_t setMasterBalance(float balance);
     static status_t getMasterBalance(float *balance);
