@@ -2016,20 +2016,22 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
                 ctrl->onUpmixPlayingPkg(uid, pkgName.c_str());
             }
         }
-        if (strstr(filteredKeyValuePairs.c_str(), "somc-prioritized-apps") != nullptr) {
+        const bool hasPrio = strstr(filteredKeyValuePairs.c_str(), "somc-prioritized-apps") != nullptr;
+        const bool hasExcl = strstr(filteredKeyValuePairs.c_str(), "somc-excluded-apps") != nullptr;
+        if (hasPrio || hasExcl) {
             AudioParameter somcParam = AudioParameter(filteredKeyValuePairs);
             String8 prioritized;
-            if (somcParam.get(String8("somc-prioritized-apps"), prioritized) == NO_ERROR) {
-                if (EffectDapController* ctrl = EffectDapController::instance()) {
-                    ctrl->onSomcPrioritizedApps(prioritized.c_str());
-                }
-            }
-        }
-        if (strstr(filteredKeyValuePairs.c_str(), "somc-excluded-apps") != nullptr) {
-            AudioParameter somcParam = AudioParameter(filteredKeyValuePairs);
             String8 excluded;
-            if (somcParam.get(String8("somc-excluded-apps"), excluded) == NO_ERROR) {
-                if (EffectDapController* ctrl = EffectDapController::instance()) {
+            const bool gotPrio = hasPrio &&
+                    somcParam.get(String8("somc-prioritized-apps"), prioritized) == NO_ERROR;
+            const bool gotExcl = hasExcl &&
+                    somcParam.get(String8("somc-excluded-apps"), excluded) == NO_ERROR;
+            if (EffectDapController* ctrl = EffectDapController::instance()) {
+                if (gotPrio && gotExcl) {
+                    ctrl->onSomcAppLists(prioritized.c_str(), excluded.c_str());
+                } else if (gotPrio) {
+                    ctrl->onSomcPrioritizedApps(prioritized.c_str());
+                } else if (gotExcl) {
                     ctrl->onSomcExcludedApps(excluded.c_str());
                 }
             }

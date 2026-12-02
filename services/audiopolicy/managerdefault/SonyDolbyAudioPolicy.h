@@ -13,6 +13,23 @@ namespace android {
 
 class AudioPolicyClientInterface;
 
+struct SonyRoutingSnapshot {
+    bool dolbyEnabled = false;
+    bool dseeEnabled = false;
+    bool upmixModeActive = false;
+    bool contents360Active = false;
+    bool sonyWinsOverDolby = false;
+
+    bool uses360RaRouting() const { return upmixModeActive || contents360Active; }
+    bool usesDseeRouting() const {
+        return !uses360RaRouting() && dseeEnabled && (!dolbyEnabled || sonyWinsOverDolby);
+    }
+    bool usesDolbyRouting() const {
+        return dolbyEnabled && !(dseeEnabled && sonyWinsOverDolby);
+    }
+};
+
+SonyRoutingSnapshot sonyQueryRoutingSnapshot(AudioPolicyClientInterface* client);
 bool sonyDolbyEnabled(AudioPolicyClientInterface* client);
 bool sonyDseeHxEnabled(AudioPolicyClientInterface* client);
 bool sonyDseePrioritized(AudioPolicyClientInterface* client);
@@ -20,10 +37,14 @@ bool sonyUsesDseeRouting(AudioPolicyClientInterface* client);
 bool sonyUsesDolbyRouting(AudioPolicyClientInterface* client);
 void sonyDolbyAdjustOutputFlags(AudioPolicyClientInterface* client, audio_stream_type_t stream,
                                 audio_output_flags_t* flags);
+void sonyDolbyAdjustOutputFlags(const SonyRoutingSnapshot& snapshot, audio_stream_type_t stream,
+                                audio_output_flags_t* flags);
 bool sonyDseeBlocksOffload(AudioPolicyClientInterface* client, audio_stream_type_t stream);
 void sonyNotifyPlayingPkgUid(AudioPolicyClientInterface* client, audio_io_handle_t io,
                              uid_t uid);
 bool sonyMusicOutputMatchesRouting(AudioPolicyClientInterface* client,
+                                   audio_output_flags_t outputFlags);
+bool sonyMusicOutputMatchesRouting(const SonyRoutingSnapshot& snapshot,
                                    audio_output_flags_t outputFlags);
 
 }  // namespace android

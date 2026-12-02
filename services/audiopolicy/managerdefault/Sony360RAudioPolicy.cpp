@@ -10,7 +10,9 @@
 #include <binder/PermissionController.h>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utils/Log.h>
 
 #include "AudioPolicyInterface.h"
@@ -38,9 +40,6 @@ bool sonyGetHalInt(AudioPolicyClientInterface* client, const char* key, int* val
 uint32_t sonyChannelCount(audio_channel_mask_t mask) {
     if (mask == AUDIO_CHANNEL_NONE) {
         return 0;
-    }
-    if (audio_channel_mask_get_representation(mask) == AUDIO_CHANNEL_REPRESENTATION_INDEX) {
-        return audio_channel_count_from_out_mask(mask);
     }
     return audio_channel_count_from_out_mask(mask);
 }
@@ -107,25 +106,45 @@ std::string sonyPackageNameForUid(uid_t uid) {
     if (uid == 0 || uid == static_cast<uid_t>(-1)) {
         return {};
     }
+    static std::mutex gUidPkgMutex;
+    static std::unordered_map<uid_t, std::string> gUidPkgCache;
+    {
+        std::lock_guard<std::mutex> lock(gUidPkgMutex);
+        auto it = gUidPkgCache.find(uid);
+        if (it != gUidPkgCache.end()) {
+            return it->second;
+        }
+    }
+
+    std::string resolved;
     Vector<String16> packages;
     PermissionController permissionController;
     permissionController.getPackagesForUid(uid, packages);
     if (!packages.isEmpty()) {
-        return String8(packages[0]).c_str();
-    }
-    std::ifstream packagesFile("/data/system/packages.list");
-    if (!packagesFile.is_open()) {
-        return {};
-    }
-    std::string package;
-    uid_t pkgUid = static_cast<uid_t>(-1);
-    while (packagesFile >> package >> pkgUid) {
-        if (pkgUid == uid) {
-            return package;
+        resolved = String8(packages[0]).c_str();
+    } else {
+        std::ifstream packagesFile("/data/system/packages.list");
+        if (packagesFile.is_open()) {
+            std::string package;
+            uid_t pkgUid = static_cast<uid_t>(-1);
+            while (packagesFile >> package >> pkgUid) {
+                if (pkgUid == uid) {
+                    resolved = package;
+                    break;
+                }
+                packagesFile.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            }
         }
-        packagesFile.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
-    return {};
+
+    if (!resolved.empty()) {
+        std::lock_guard<std::mutex> lock(gUidPkgMutex);
+        if (gUidPkgCache.size() >= 64) {
+            gUidPkgCache.clear();
+        }
+        gUidPkgCache.emplace(uid, resolved);
+    }
+    return resolved;
 }
 
 bool sonyIsUpmixApplicable(AudioPolicyClientInterface* client) {
@@ -247,13 +266,8 @@ void sonyUpdate360RaContentsForConfig(AudioPolicyClientInterface* client,
 void sonyUpdate360RaContentsForClient(AudioPolicyClientInterface* client,
                                       audio_stream_type_t stream,
                                       audio_channel_mask_t channelMask, bool starting) {
-    if (client == nullptr) {
-        return;
-    }
-    if (stream != AUDIO_STREAM_MUSIC) {
-        if (!starting) {
-            sonySet360RaContents(client, false);
-        }
+    // Chi luong nhac moi duoc cap nhat 360ra_contents; stream thong bao/nhac chuong khong duoc tat nham
+    if (client == nullptr || stream != AUDIO_STREAM_MUSIC) {
         return;
     }
     if (starting) {

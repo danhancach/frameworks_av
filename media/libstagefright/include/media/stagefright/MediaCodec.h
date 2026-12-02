@@ -567,6 +567,10 @@ private:
 
     Domain mDomain;
     AString mLogSessionId;
+    bool mSonyDseeNotified = false;
+    AString mSonyDseeMime;
+    int32_t mSonyDseeBitrate = 0;
+    void clearSonyDseeCodecClient();
     int32_t mWidth;
     int32_t mHeight;
     int32_t mRotationDegrees;

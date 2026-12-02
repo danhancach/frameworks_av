@@ -43,7 +43,7 @@ void* dolbyPropertyWatchEntry(void* /*arg*/) {
             }
         }
         uint32_t newSerial = serial;
-        const timespec timeout = {1, 0};
+        const timespec timeout = {0, 250000000};
         if (__system_property_wait(pi, serial, &newSerial, &timeout)) {
             serial = newSerial;
             if (EffectDapController* ctrl = EffectDapController::instance()) {
@@ -52,6 +52,19 @@ void* dolbyPropertyWatchEntry(void* /*arg*/) {
         }
     }
     return nullptr;
+}
+
+static std::string resolvePackageNameForUid(uid_t uid) {
+    if (uid == 0 || uid == static_cast<uid_t>(-1)) {
+        return {};
+    }
+    Vector<String16> packages;
+    PermissionController permissionController;
+    permissionController.getPackagesForUid(uid, packages);
+    if (!packages.isEmpty()) {
+        return String8(packages[0]).c_str();
+    }
+    return {};
 }
 
 static std::vector<std::string> parseSomcPkgList(const char* list) {
@@ -116,6 +129,7 @@ EffectDapController::EffectDapController() {
                 applyDapParamUpdate_l(params);
             },
             [this](bool dolbyOn) {
+                bool shouldInvalidate = false;
                 {
                     Mutex::Autolock _l(mLock);
                     // DMS reports effective processing, which may be OFF while
@@ -127,8 +141,9 @@ EffectDapController::EffectDapController() {
                     }
                     mDolbyHalOn = dolbyOn;
                     updateBypassFromProperty_l();
+                    shouldInvalidate = consumeInvalidateAfterUnlock_l();
                 }
-                runAfterRoutingUpdate();
+                runAfterRoutingUpdate(shouldInvalidate);
             });
 }
 
@@ -154,18 +169,36 @@ void EffectDapController::destroy() {
 }
 
 void EffectDapController::startPropertyWatcher() {
+    Mutex::Autolock _l(mLock);
     if (mPropWatchRunning.exchange(true)) {
         return;
     }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&mPropWatchThread, &attr, dolbyPropertyWatchEntry, nullptr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+    const int rc = pthread_create(&mPropWatchThread, &attr, dolbyPropertyWatchEntry, nullptr);
     pthread_attr_destroy(&attr);
+    if (rc == 0) {
+        mPropWatchStarted = true;
+    } else {
+        mPropWatchRunning.store(false);
+        ALOGE("%s: pthread_create failed: %d", __func__, rc);
+    }
 }
 
 void EffectDapController::stopPropertyWatcher() {
     mPropWatchRunning.store(false);
+    pthread_t threadToJoin{};
+    bool shouldJoin = false;
+    {
+        Mutex::Autolock _l(mLock);
+        shouldJoin = mPropWatchStarted;
+        mPropWatchStarted = false;
+        threadToJoin = mPropWatchThread;
+    }
+    if (shouldJoin) {
+        pthread_join(threadToJoin, nullptr);
+    }
 }
 
 bool EffectDapController::propertyWatcherRunning() const {
@@ -219,48 +252,76 @@ bool EffectDapController::isPlayingPkgPrioritized_l() const {
     if (pkgInSomcList(mPlayingPkgName, mExcludedApps)) {
         return false;
     }
-    if (pkgInSomcList(mPlayingPkgName, mPrioritizedApps)) {
-        return true;
-    }
-    if (mPlayingPkgUid == static_cast<uid_t>(-1) || mPlayingPkgUid == 0) {
-        return false;
-    }
-    PermissionController permissionController;
-    for (const auto& pkg : mPrioritizedApps) {
-        const int pkgUid = permissionController.getPackageUid(String16(pkg.c_str()), 0);
-        if (pkgUid >= 0 && static_cast<uid_t>(pkgUid) == mPlayingPkgUid) {
-            return true;
-        }
-    }
-    return false;
+    return pkgInSomcList(mPlayingPkgName, mPrioritizedApps);
 }
 
-bool EffectDapController::queryUpmixSupportedPkg_l() {
-    if (isPlayingPkgPrioritized_l()) {
-        ALOGI("%s: Upmix Supported Pkg status cached: prioritized list", __func__);
-        return true;
-    }
-    if (mAudioFlinger == nullptr) {
+bool EffectDapController::queryHalUpmixSupported(bool* outSupported) const {
+    if (outSupported == nullptr) {
         return false;
     }
-    const String8 result = mAudioFlinger->querySonyHalParameters(String8("isUpmixSupportedPkg"));
+    *outSupported = false;
+    AudioFlinger* af = mAudioFlinger;
+    if (af == nullptr) {
+        return false;
+    }
+    const String8 result = af->querySonyHalParameters(String8("isUpmixSupportedPkg"));
     if (result.length() == 0) {
         return false;
     }
     AudioParameter param(result);
     int value = 0;
     if (param.getInt(String8("isUpmixSupportedPkg"), value) == NO_ERROR) {
-        const bool supported = value != 0;
-        ALOGI("%s: Upmix Supported Pkg status cached: HAL=%d", __func__, supported ? 1 : 0);
-        return supported;
+        *outSupported = value != 0;
+        ALOGI("%s: Upmix Supported Pkg status cached: HAL=%d", __func__, *outSupported ? 1 : 0);
+        return true;
     }
     String8 str;
     if (param.get(String8("isUpmixSupportedPkg"), str) == NO_ERROR) {
-        const bool supported = str == "1" || str == "true";
+        *outSupported = str == "1" || str == "true";
         ALOGI("%s: Upmix Supported Pkg status cached: HAL=%s", __func__, str.c_str());
-        return supported;
+        return true;
     }
     return false;
+}
+
+void EffectDapController::finishUpmixPriorityRefresh(uid_t expectedUid,
+                                                     const std::string& expectedPkg) {
+    bool needHalQuery = false;
+    bool shouldInvalidate = false;
+    {
+        Mutex::Autolock _l(mLock);
+        if (isPlayingPkgPrioritized_l()) {
+            ALOGI("%s: Upmix Supported Pkg status cached: prioritized list", __func__);
+            mUpmixSupportedPkg = true;
+            updateEffectPriority_l();
+            char value[PROPERTY_VALUE_MAX] = {};
+            property_get(kDolbyEnabledProp, value, "0");
+            const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
+            finishRoutingUpdate_l(dolbyOn);
+            shouldInvalidate = consumeInvalidateAfterUnlock_l();
+        } else {
+            needHalQuery = true;
+        }
+    }
+
+    if (needHalQuery) {
+        // Truy van HAL ngoai mLock de tranh giu khoa qua Binder/HAL IPC
+        bool halSupported = false;
+        queryHalUpmixSupported(&halSupported);
+
+        Mutex::Autolock _l(mLock);
+        if (mPlayingPkgUid == expectedUid && mPlayingPkgName == expectedPkg) {
+            mUpmixSupportedPkg = isPlayingPkgPrioritized_l() || halSupported;
+            updateEffectPriority_l();
+            char value[PROPERTY_VALUE_MAX] = {};
+            property_get(kDolbyEnabledProp, value, "0");
+            const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
+            finishRoutingUpdate_l(dolbyOn);
+            shouldInvalidate = consumeInvalidateAfterUnlock_l();
+        }
+    }
+
+    runAfterRoutingUpdate(shouldInvalidate);
 }
 
 void EffectDapController::updateEffectPriority_l() {
@@ -317,77 +378,90 @@ void EffectDapController::on360RaContents(bool active) {
 }
 
 void EffectDapController::onUpmixPlayingPkg(uid_t uid, const char* packageName) {
+    // Phan giai ten package ngoai mLock 1 lan duy nhat thay vi goi 33 lan trong khoa
+    std::string pkgStr = (packageName != nullptr) ? packageName : "";
+    if (pkgStr.empty() && uid != 0 && uid != static_cast<uid_t>(-1)) {
+        pkgStr = resolvePackageNameForUid(uid);
+    }
     {
         Mutex::Autolock _l(mLock);
-        const std::string pkgStr = (packageName != nullptr) ? packageName : "";
         if (mPlayingPkgUid == uid && mPlayingPkgName == pkgStr) {
             return;
         }
         mPlayingPkgUid = uid;
+        mPlayingPkgName = pkgStr;
         if (!pkgStr.empty()) {
-            mPlayingPkgName = pkgStr;
-            ALOGI("%s: uid=%u pkg=%s", __func__, uid, packageName);
+            ALOGI("%s: uid=%u pkg=%s", __func__, uid, pkgStr.c_str());
         } else {
-            mPlayingPkgName.clear();
             ALOGI("%s: uid=%u", __func__, uid);
         }
-        mUpmixSupportedPkg = queryUpmixSupportedPkg_l();
-        updateEffectPriority_l();
-        char value[PROPERTY_VALUE_MAX] = {};
-        property_get(kDolbyEnabledProp, value, "0");
-        const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
-        finishRoutingUpdate_l(dolbyOn);
     }
-    runAfterRoutingUpdate();
+    finishUpmixPriorityRefresh(uid, pkgStr);
 }
 
 void EffectDapController::onSomcPrioritizedApps(const char* prioritizedApps) {
+    std::vector<std::string> next = parseSomcPkgList(prioritizedApps);
+    uid_t uid = static_cast<uid_t>(-1);
+    std::string pkgName;
     {
         Mutex::Autolock _l(mLock);
         // SE thoat Effect Priority van SetParameters cung list — khong invalidate neu khong doi
-        std::vector<std::string> next = parseSomcPkgList(prioritizedApps);
         if (next == mPrioritizedApps) {
             return;
         }
         mPrioritizedApps = std::move(next);
+        uid = mPlayingPkgUid;
+        pkgName = mPlayingPkgName;
         ALOGI("%s: prioritized=%zu playing_pkg=%s", __func__, mPrioritizedApps.size(),
-              mPlayingPkgName.empty() ? "(none)" : mPlayingPkgName.c_str());
-        mUpmixSupportedPkg = queryUpmixSupportedPkg_l();
-        updateEffectPriority_l();
-        char value[PROPERTY_VALUE_MAX] = {};
-        property_get(kDolbyEnabledProp, value, "0");
-        const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
-        // Chi invalidate khi DSEE route thuc su doi (giong onUpmixPlayingPkg)
-        finishRoutingUpdate_l(dolbyOn);
+              pkgName.empty() ? "(none)" : pkgName.c_str());
     }
-    runAfterRoutingUpdate();
+    finishUpmixPriorityRefresh(uid, pkgName);
 }
 
 void EffectDapController::onSomcExcludedApps(const char* excludedApps) {
+    std::vector<std::string> next = parseSomcPkgList(excludedApps);
+    uid_t uid = static_cast<uid_t>(-1);
+    std::string pkgName;
     {
         Mutex::Autolock _l(mLock);
         // SE thoat Effect Priority van SetParameters cung list — khong invalidate neu khong doi
-        std::vector<std::string> next = parseSomcPkgList(excludedApps);
         if (next == mExcludedApps) {
             return;
         }
         mExcludedApps = std::move(next);
+        uid = mPlayingPkgUid;
+        pkgName = mPlayingPkgName;
         ALOGI("%s: excluded=%zu playing_pkg=%s", __func__, mExcludedApps.size(),
-              mPlayingPkgName.empty() ? "(none)" : mPlayingPkgName.c_str());
-        mUpmixSupportedPkg = queryUpmixSupportedPkg_l();
-        updateEffectPriority_l();
-        char value[PROPERTY_VALUE_MAX] = {};
-        property_get(kDolbyEnabledProp, value, "0");
-        const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
-        // Chi invalidate khi DSEE route thuc su doi (giong onUpmixPlayingPkg)
-        finishRoutingUpdate_l(dolbyOn);
+              pkgName.empty() ? "(none)" : pkgName.c_str());
     }
-    runAfterRoutingUpdate();
+    finishUpmixPriorityRefresh(uid, pkgName);
 }
 
 void EffectDapController::onSomcAppLists(const char* prioritizedApps, const char* excludedApps) {
-    onSomcPrioritizedApps(prioritizedApps);
-    onSomcExcludedApps(excludedApps);
+    std::vector<std::string> nextPrio = parseSomcPkgList(prioritizedApps);
+    std::vector<std::string> nextExcl = parseSomcPkgList(excludedApps);
+    uid_t uid = static_cast<uid_t>(-1);
+    std::string pkgName;
+    {
+        Mutex::Autolock _l(mLock);
+        const bool prioChanged = (nextPrio != mPrioritizedApps);
+        const bool exclChanged = (nextExcl != mExcludedApps);
+        if (!prioChanged && !exclChanged) {
+            return;
+        }
+        if (prioChanged) {
+            mPrioritizedApps = std::move(nextPrio);
+        }
+        if (exclChanged) {
+            mExcludedApps = std::move(nextExcl);
+        }
+        uid = mPlayingPkgUid;
+        pkgName = mPlayingPkgName;
+        ALOGI("%s: prioritized=%zu excluded=%zu playing_pkg=%s", __func__,
+              mPrioritizedApps.size(), mExcludedApps.size(),
+              pkgName.empty() ? "(none)" : pkgName.c_str());
+    }
+    finishUpmixPriorityRefresh(uid, pkgName);
 }
 
 bool EffectDapController::isMusicListenerEffect(const sp<IAfEffectBase>& effect) {
@@ -640,14 +714,19 @@ void EffectDapController::effectReleased(const sp<IAfEffectModule>& effect) {
     if (!isDapEffect(effect)) {
         return;
     }
-    Mutex::Autolock _l(mLock);
-    if (mDapEffect == effect) {
-        mDapEffect.clear();
-        mDapPlaybackThread.clear();
-        mBypassed = true;
-        if (mDmsClient != nullptr) {
-            mDmsClient->disconnect();
+    bool shouldDisconnect = false;
+    {
+        Mutex::Autolock _l(mLock);
+        if (mDapEffect == effect) {
+            mDapEffect.clear();
+            mDapPlaybackThread.clear();
+            mBypassed = true;
+            shouldDisconnect = (mDmsClient != nullptr);
         }
+    }
+    // Ngat ket noi DMS ngoai mLock de tranh deadlock voi HIDL callback
+    if (shouldDisconnect) {
+        mDmsClient->disconnect();
     }
     ALOGD("%s() DAP effect released %p", __func__, effect.get());
 }
@@ -666,14 +745,17 @@ void EffectDapController::effectSuspended(const sp<IAfEffectBase>& effect, bool 
 }
 
 void EffectDapController::updateBypassFromProperty() {
+    bool shouldInvalidate = false;
     {
         Mutex::Autolock _l(mLock);
         updateBypassFromProperty_l();
+        shouldInvalidate = consumeInvalidateAfterUnlock_l();
     }
-    runAfterRoutingUpdate();
+    runAfterRoutingUpdate(shouldInvalidate);
 }
 
 void EffectDapController::updateBypassFromDolbyHalState(bool dolbyOn) {
+    bool shouldInvalidate = false;
     {
         Mutex::Autolock _l(mLock);
         const bool halChanged = (mDolbyHalOn != dolbyOn);
@@ -683,12 +765,14 @@ void EffectDapController::updateBypassFromDolbyHalState(bool dolbyOn) {
             ALOGI("%s() hal dolby=%d", __func__, dolbyOn ? 1 : 0);
         }
         updateBypassFromProperty_l();
+        shouldInvalidate = consumeInvalidateAfterUnlock_l();
     }
-    runAfterRoutingUpdate();
+    runAfterRoutingUpdate(shouldInvalidate);
 }
 
 void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
     bool finishDap = false;
+    bool shouldInvalidate = false;
     {
         Mutex::Autolock _l(mLock);
         const bool halChanged = (mDseeHalOn != dseeOn);
@@ -705,8 +789,12 @@ void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
             finishDap = true;
         }
         updateBypassFromProperty_l();
+        shouldInvalidate = consumeInvalidateAfterUnlock_l();
     }
-    runAfterRoutingUpdate();
+    const int dseeSleepUs = dseeOn
+            ? property_get_int32("vendor.audio.invalidate_sleep_dsee_on", 50000)
+            : property_get_int32("vendor.audio.invalidate_sleep_dsee_off", 120000);
+    runAfterRoutingUpdate(shouldInvalidate, dseeSleepUs);
     if (finishDap) {
         Mutex::Autolock _l(mLock);
         finishDapRestartForPregain_l();
@@ -735,16 +823,22 @@ void EffectDapController::finishRoutingUpdate_l(bool dolbyOn) {
     mEffectiveDolbyRoute = dolbyMixerRoute;
 }
 
-void EffectDapController::runAfterRoutingUpdate() {
-    if (!mInvalidateMusicAfterUnlock) {
+bool EffectDapController::consumeInvalidateAfterUnlock_l() {
+    const bool shouldInvalidate = mInvalidateMusicAfterUnlock;
+    mInvalidateMusicAfterUnlock = false;
+    return shouldInvalidate;
+}
+
+void EffectDapController::runAfterRoutingUpdate(bool shouldInvalidate, int sleepBeforeUsOverride) {
+    if (!shouldInvalidate) {
         return;
     }
-    mInvalidateMusicAfterUnlock = false;
     if (mAudioFlinger != nullptr) {
         // Su dung scheduleSonyMusicRoutingInvalidate voi khoang dem em ai de tranh cat ngang buffer audio gay pop
-        scheduleSonyMusicRoutingInvalidate(
-                mAudioFlinger, false,
-                property_get_int32("vendor.audio.invalidate_sleep_before", 100000));
+        const int sleepUs = sleepBeforeUsOverride >= 0
+                ? sleepBeforeUsOverride
+                : property_get_int32("vendor.audio.invalidate_sleep_before", 100000);
+        scheduleSonyMusicRoutingInvalidate(mAudioFlinger, false, sleepUs);
     }
 }
 

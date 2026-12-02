@@ -63,14 +63,16 @@ private:
     static bool isDapEffect(const sp<IAfEffectBase>& effect);
     static bool isUpmixEffect(const sp<IAfEffectBase>& effect);
     void updateEffectPriority_l();
-    bool queryUpmixSupportedPkg_l();
+    bool queryHalUpmixSupported(bool* outSupported) const;
     bool isPlayingPkgPrioritized_l() const;
     status_t setSkipEffectProcess_l(const sp<IAfEffectModule>& effect, bool skip);
     status_t setBypass_l(bool bypass);
     void applyBypassState_l(bool dolbyOn);
     void updateBypassFromProperty_l();
     void finishRoutingUpdate_l(bool dolbyOn);
-    void runAfterRoutingUpdate();
+    bool consumeInvalidateAfterUnlock_l();
+    void runAfterRoutingUpdate(bool shouldInvalidate, int sleepBeforeUsOverride = -1);
+    void finishUpmixPriorityRefresh(uid_t expectedUid, const std::string& expectedPkg);
     void finishDapRestartForPregain_l();
     void executePregainPrep_l(const sp<IAfPlaybackThread>& mlThread);
     void runPregainPrepSync(const sp<IAfPlaybackThread>& mlThread,
@@ -114,6 +116,7 @@ private:
     nsecs_t mLastPregPrepNs = 0;
 
     std::atomic<bool> mPropWatchRunning{false};
+    bool mPropWatchStarted = false;
     pthread_t mPropWatchThread{};
 };
 

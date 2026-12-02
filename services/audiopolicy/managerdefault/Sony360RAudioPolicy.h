@@ -13,6 +13,7 @@ class AudioPolicyClientInterface;
 
 bool sony360RaEnabled();
 bool sony360RaUpmixModeActive(AudioPolicyClientInterface* client);
+bool sony360RaContentsActive(AudioPolicyClientInterface* client);
 bool sonyUses360RaEffectRouting(AudioPolicyClientInterface* client);
 void sony360RaForceMixerRoutingFlags(audio_output_flags_t* flags);
 bool sonyIs360RaChannelMask(audio_channel_mask_t mask);

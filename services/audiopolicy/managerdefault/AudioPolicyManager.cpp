@@ -1741,9 +1741,15 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
 
     *output = AUDIO_IO_HANDLE_NONE;
 
+    const bool musicStream = (stream == AUDIO_STREAM_MUSIC);
+    const SonyRoutingSnapshot sonyRouting = musicStream
+            ? sonyQueryRoutingSnapshot(mpClientInterface)
+            : SonyRoutingSnapshot{};
+    const bool useDseeRouting = musicStream && sonyRouting.usesDseeRouting();
+    const bool useDolbyRouting = musicStream && sonyRouting.usesDolbyRouting();
+
     // Block direct when Dolby mixer routing; allow DIRECT when DSEE routing wins.
-    if (stream == AUDIO_STREAM_MUSIC && sonyUsesDolbyRouting(mpClientInterface) &&
-            !sonyUsesDseeRouting(mpClientInterface)) {
+    if (useDolbyRouting && !useDseeRouting) {
         return NAME_NOT_FOUND;
     }
 
@@ -1790,7 +1796,7 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
                 flags, true /* directOnly */);
     };
 
-    if (stream == AUDIO_STREAM_MUSIC && sonyUsesDseeRouting(mpClientInterface) &&
+    if (useDseeRouting &&
             (flags & AUDIO_OUTPUT_FLAG_DIRECT) != 0 &&
             (flags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) == 0) {
         // direct_pcm profiles are integer PCM only (stock DSEE uses pcm32 DIRECT).
@@ -1823,7 +1829,7 @@ status_t AudioPolicyManager::openDirectOutput(audio_stream_type_t stream,
     }
 
     if (profile == nullptr) {
-        if (stream == AUDIO_STREAM_MUSIC && sonyUsesDseeRouting(mpClientInterface)) {
+        if (useDseeRouting) {
             ALOGW("%s DSEE routing: no direct_pcm profile sr=%u fmt=%#x ch=%#x flags=%#x",
                   __func__, openConfig.sample_rate, openConfig.format, openConfig.channel_mask,
                   flags);
@@ -3003,14 +3009,20 @@ status_t AudioPolicyManager::stopOutput(audio_port_handle_t portId)
 
     if (status == NO_ERROR ) {
         if (client->stream() == AUDIO_STREAM_MUSIC) {
-            sonyUpdate360RaContentsForClient(mpClientInterface, client->stream(),
-                                             client->config().channel_mask, false);
             bool hasOtherMusic = false;
+            bool hasOther360Ra = false;
             for (const auto& other : outputDesc->getClientIterable()) {
-                if (other->portId() != portId && other->stream() == AUDIO_STREAM_MUSIC) {
+                if (other->portId() != portId && other->stream() == AUDIO_STREAM_MUSIC &&
+                        outputDesc->isClientActive(other)) {
                     hasOtherMusic = true;
-                    break;
+                    if (sonyIs360RaChannelMask(other->config().channel_mask)) {
+                        hasOther360Ra = true;
+                    }
                 }
+            }
+            if (!hasOther360Ra) {
+                sonyUpdate360RaContentsForClient(mpClientInterface, client->stream(),
+                                                 client->config().channel_mask, false);
             }
             if (!hasOtherMusic) {
                 sonyNotifyPlayingPkgUid(mpClientInterface, outputDesc->mIoHandle, 0);
@@ -10301,12 +10313,14 @@ void AudioPolicyManager::sonyInvalidateAllMusicTracks() {
 }
 
 void AudioPolicyManager::sonyInvalidateMismatchedMusicTracks() {
-    const bool dolbyOn = sonyDolbyEnabled(mpClientInterface);
-    const bool dseeOn = sonyDseeHxEnabled(mpClientInterface);
+    // Lay snapshot HAL 1 lan duy nhat truoc khi duyet danh sach output
+    const SonyRoutingSnapshot routing = sonyQueryRoutingSnapshot(mpClientInterface);
+    const bool dolbyOn = routing.dolbyEnabled;
+    const bool dseeOn = routing.dseeEnabled;
     PortHandleVector clientsToInvalidate;
     for (size_t i = 0; i < mOutputs.size(); i++) {
         const sp<SwAudioOutputDescriptor>& outputDesc = mOutputs[i];
-        if (sonyMusicOutputMatchesRouting(mpClientInterface, outputDesc->mFlags)) {
+        if (sonyMusicOutputMatchesRouting(routing, outputDesc->mFlags)) {
             continue;
         }
         for (const sp<TrackClientDescriptor>& client : outputDesc->getClientIterable()) {

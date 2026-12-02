@@ -63,18 +63,30 @@ bool sonySonyEffectWinsOverDolby(AudioPolicyClientInterface* client) {
     if (sonyGetHalInt(client, "isUpmixSupportedPkg", &upmixPkg) && upmixPkg != 0) {
         return true;
     }
+    // sonyGetHalBool da kiem tra ca kieu int va string, khong can goi HAL lan 2
     bool dseePrio = false;
     if (sonyGetHalBool(client, "is_dsee_prioritized", &dseePrio) && dseePrio) {
-        return true;
-    }
-    int dseePrioInt = 0;
-    if (sonyGetHalInt(client, "is_dsee_prioritized", &dseePrioInt) && dseePrioInt != 0) {
         return true;
     }
     return false;
 }
 
 }  // namespace
+
+SonyRoutingSnapshot sonyQueryRoutingSnapshot(AudioPolicyClientInterface* client) {
+    SonyRoutingSnapshot snapshot;
+    snapshot.dolbyEnabled = sonyDolbyEnabled(client);
+    snapshot.dseeEnabled = sonyDseeHxEnabled(client);
+    if (sony360RaEnabled()) {
+        snapshot.upmixModeActive = sony360RaUpmixModeActive(client);
+        snapshot.contents360Active = sony360RaContentsActive(client);
+    }
+    // Chi hoi uu tien app khi ca Dolby va DSEE deu bat va khong co 360RA
+    if (!snapshot.uses360RaRouting() && snapshot.dolbyEnabled && snapshot.dseeEnabled) {
+        snapshot.sonyWinsOverDolby = sonySonyEffectWinsOverDolby(client);
+    }
+    return snapshot;
+}
 
 bool sonyDolbyEnabled(AudioPolicyClientInterface* client) {
     bool enabled = false;
@@ -84,9 +96,8 @@ bool sonyDolbyEnabled(AudioPolicyClientInterface* client) {
     if (sonyGetHalBool(client, "dolby_dap_enable", &enabled)) {
         return enabled;
     }
-    int enable = 0;
-    if (sonyGetHalInt(client, "dolby_enable", &enable)) {
-        return enable != 0;
+    if (sonyGetHalBool(client, "dolby_enable", &enabled)) {
+        return enabled;
     }
 
     char value[PROPERTY_VALUE_MAX] = {};
@@ -105,10 +116,6 @@ bool sonyDseeHxEnabled(AudioPolicyClientInterface* client) {
     if (sonyGetHalBool(client, "dsee_hx_state", &enabled)) {
         return enabled;
     }
-    int state = 0;
-    if (sonyGetHalInt(client, "dsee_hx_state", &state)) {
-        return state != 0;
-    }
     return false;
 }
 
@@ -121,16 +128,16 @@ bool sonyDseePrioritized(AudioPolicyClientInterface* client) {
 }
 
 bool sonyUsesDseeRouting(AudioPolicyClientInterface* client) {
-    if (sonyUses360RaEffectRouting(client)) {
+    if (!sonyDseeHxEnabled(client)) {
         return false;
     }
-    if (!sonyDseeHxEnabled(client)) {
+    if (sonyUses360RaEffectRouting(client)) {
         return false;
     }
     if (!sonyDolbyEnabled(client)) {
         return true;
     }
-  // Dolby + DSEE: same arbitration as Dolby + 360 — prioritized app routes DSEE (direct).
+    // Dolby + DSEE: app uu tien dung DSEE (direct).
     return sonySonyEffectWinsOverDolby(client);
 }
 
@@ -144,21 +151,18 @@ bool sonyUsesDolbyRouting(AudioPolicyClientInterface* client) {
     return true;
 }
 
-void sonyDolbyAdjustOutputFlags(AudioPolicyClientInterface* client, audio_stream_type_t stream,
+void sonyDolbyAdjustOutputFlags(const SonyRoutingSnapshot& snapshot, audio_stream_type_t stream,
                                 audio_output_flags_t* flags) {
     if (flags == nullptr || stream != AUDIO_STREAM_MUSIC) {
         return;
     }
 
-    const bool dolbyOn = sonyDolbyEnabled(client);
-    const bool dseeOn = sonyDseeHxEnabled(client);
-    const bool sonyWins = sonySonyEffectWinsOverDolby(client);
-    const bool useDseeRouting = sonyUsesDseeRouting(client);
-    const bool useDolbyRouting = sonyUsesDolbyRouting(client);
-    const bool use360RaRouting = sonyUses360RaEffectRouting(client);
+    const bool useDseeRouting = snapshot.usesDseeRouting();
+    const bool useDolbyRouting = snapshot.usesDolbyRouting();
+    const bool use360RaRouting = snapshot.uses360RaRouting();
     if (!useDseeRouting && !useDolbyRouting && !use360RaRouting) {
         ALOGI("%s() dolby=%d dsee=%d no routing change flags=0x%x",
-              __func__, dolbyOn ? 1 : 0, dseeOn ? 1 : 0, *flags);
+              __func__, snapshot.dolbyEnabled ? 1 : 0, snapshot.dseeEnabled ? 1 : 0, *flags);
         return;
     }
 
@@ -179,9 +183,17 @@ void sonyDolbyAdjustOutputFlags(AudioPolicyClientInterface* client, audio_stream
     }
 
     ALOGI("%s() dolby=%d dsee=%d sony_wins=%d dsee_route=%d dolby_route=%d 360ra_route=%d flags 0x%x -> 0x%x",
-          __func__, dolbyOn ? 1 : 0, dseeOn ? 1 : 0, sonyWins ? 1 : 0,
-          useDseeRouting ? 1 : 0, useDolbyRouting ? 1 : 0, use360RaRouting ? 1 : 0,
-          before, *flags);
+          __func__, snapshot.dolbyEnabled ? 1 : 0, snapshot.dseeEnabled ? 1 : 0,
+          snapshot.sonyWinsOverDolby ? 1 : 0, useDseeRouting ? 1 : 0,
+          useDolbyRouting ? 1 : 0, use360RaRouting ? 1 : 0, before, *flags);
+}
+
+void sonyDolbyAdjustOutputFlags(AudioPolicyClientInterface* client, audio_stream_type_t stream,
+                                audio_output_flags_t* flags) {
+    if (flags == nullptr || stream != AUDIO_STREAM_MUSIC) {
+        return;
+    }
+    sonyDolbyAdjustOutputFlags(sonyQueryRoutingSnapshot(client), stream, flags);
 }
 
 bool sonyDseeBlocksOffload(AudioPolicyClientInterface* client, audio_stream_type_t stream) {
@@ -205,11 +217,11 @@ void sonyNotifyPlayingPkgUid(AudioPolicyClientInterface* client, audio_io_handle
     client->setParameters(AUDIO_IO_HANDLE_NONE, param.toString());
 }
 
-bool sonyMusicOutputMatchesRouting(AudioPolicyClientInterface* client,
+bool sonyMusicOutputMatchesRouting(const SonyRoutingSnapshot& snapshot,
                                    audio_output_flags_t outputFlags) {
-    const bool useDseeRouting = sonyUsesDseeRouting(client);
-    const bool useDolbyRouting = sonyUsesDolbyRouting(client);
-    const bool use360RaRouting = sonyUses360RaEffectRouting(client);
+    const bool useDseeRouting = snapshot.usesDseeRouting();
+    const bool useDolbyRouting = snapshot.usesDolbyRouting();
+    const bool use360RaRouting = snapshot.uses360RaRouting();
 
     const bool onDirect = (outputFlags & AUDIO_OUTPUT_FLAG_DIRECT) != 0 &&
             (outputFlags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) == 0;
@@ -234,6 +246,11 @@ bool sonyMusicOutputMatchesRouting(AudioPolicyClientInterface* client,
         return onDirect;
     }
     return true;
+}
+
+bool sonyMusicOutputMatchesRouting(AudioPolicyClientInterface* client,
+                                   audio_output_flags_t outputFlags) {
+    return sonyMusicOutputMatchesRouting(sonyQueryRoutingSnapshot(client), outputFlags);
 }
 
 } // namespace android

@@ -32,10 +32,10 @@ private:
 
     void onDapParamUpdate(const std::vector<uint8_t>& params);
     void onServiceDied();
-    void disconnectLocked() REQUIRES(mLock);
-    void refreshCachedStateLocked() REQUIRES(mLock);
 
     struct HidlState;
+    struct CallbackGate;
+    std::shared_ptr<CallbackGate> mGate;
     std::unique_ptr<HidlState> mHidl;
 
     Mutex mLock;

@@ -1661,7 +1661,21 @@ MediaCodec::MediaCodec(
 
 }
 
+void MediaCodec::clearSonyDseeCodecClient() {
+    if (!mSonyDseeNotified) {
+        return;
+    }
+    mSonyDseeNotified = false;
+    const uid_t uid = mResourceManagerProxy != nullptr
+            ? mResourceManagerProxy->clientUid()
+            : static_cast<uid_t>(-1);
+    sonyDseeNotifyCodecClient(uid, mSonyDseeMime.c_str(), mSonyDseeBitrate, false);
+    mSonyDseeMime.clear();
+    mSonyDseeBitrate = 0;
+}
+
 MediaCodec::~MediaCodec() {
+    clearSonyDseeCodecClient();
     if (mState != UNINITIALIZED) {
         ALOGI("Codec must have been in UNINITIALIZED state, but is in an invalid state %s",
               stateString(mState).c_str());
@@ -4955,6 +4969,9 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                                 interestingFormat->findInt32(KEY_BIT_RATE, &bitrate);
                             }
                             const uid_t uid = mResourceManagerProxy->clientUid();
+                            mSonyDseeNotified = true;
+                            mSonyDseeMime = mime;
+                            mSonyDseeBitrate = bitrate;
                             sonyDseeNotifyCodecClient(uid, mime.c_str(), bitrate, true);
                         }
                     }
@@ -5448,6 +5465,7 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                     ClientConfigParcel clientConfig;
                     initClientConfigParcel(clientConfig);
                     mResourceManagerProxy->notifyClientStopped(clientConfig);
+                    clearSonyDseeCodecClient();
 
                     setState(INITIALIZED);
 
@@ -5489,6 +5507,7 @@ void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
                     }
 
                     mResourceManagerProxy->removeClient();
+                    clearSonyDseeCodecClient();
                     mDetachedSurface.reset();
 
                     if (mReplyID != nullptr) {

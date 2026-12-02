@@ -11,10 +11,10 @@
 
 #include <cutils/properties.h>
 #include <pthread.h>
-#include <unistd.h>
+#include <time.h>
 #include <utils/Log.h>
 
-#include <atomic>
+#include <cstdint>
 
 namespace android {
 
@@ -23,15 +23,43 @@ namespace {
 constexpr int kDefaultSleepBeforeUs = 100000;  // shorter than HAL 300ms — framework leads reroute
 constexpr int kDefaultSleepAfterUs = 0;
 
-std::atomic<uint32_t> gRequestId{0};
-std::atomic<uint32_t> gPendingId{0};
-std::atomic<bool> gWorkerRunning{false};
-std::atomic<bool> gInvalidateAllTracks{false};
-std::atomic<int> gSleepBeforeUsOverride{-1};
 pthread_t gWorkerThread{};
 pthread_mutex_t gMutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t gCond = PTHREAD_COND_INITIALIZER;
+pthread_cond_t gCond{};
+bool gCondInitialized = false;
+bool gWorkerRunning = false;
+bool gWorkerStarted = false;
+bool gPending = false;
+bool gInvalidateAllTracks = false;
+int64_t gDeadlineNs = 0;
+int gLastSleepBeforeUs = 0;
 AudioFlinger* gAudioFlinger = nullptr;
+
+int64_t nowMonotonicNs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+struct timespec nsToTimespec(int64_t ns) {
+    struct timespec ts {};
+    ts.tv_sec = static_cast<time_t>(ns / 1000000000LL);
+    ts.tv_nsec = static_cast<long>(ns % 1000000000LL);
+    return ts;
+}
+
+// Khoi tao condvar theo CLOCK_MONOTONIC duoi gMutex
+void ensureCondInitializedLocked() {
+    if (gCondInitialized) {
+        return;
+    }
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&gCond, &attr);
+    pthread_condattr_destroy(&attr);
+    gCondInitialized = true;
+}
 
 int sonySleepUs(const char* prop, int defaultUs) {
     const int value = property_get_int32(prop, defaultUs);
@@ -43,65 +71,70 @@ bool sonyFrameworkInvalidateSkipped() {
 }
 
 void* workerEntry(void* /*arg*/) {
-    while (gWorkerRunning.load()) {
-        uint32_t reqId = 0;
-        int sleepBeforeOverride = -1;
-        {
-            pthread_mutex_lock(&gMutex);
-            while (gWorkerRunning.load() && gPendingId.load() == 0) {
-                pthread_cond_wait(&gCond, &gMutex);
-            }
-            if (!gWorkerRunning.load()) {
-                pthread_mutex_unlock(&gMutex);
-                break;
-            }
-            reqId = gPendingId.exchange(0);
-            sleepBeforeOverride = gSleepBeforeUsOverride.exchange(-1);
-            pthread_mutex_unlock(&gMutex);
+    pthread_mutex_lock(&gMutex);
+    while (gWorkerRunning) {
+        while (gWorkerRunning && !gPending) {
+            pthread_cond_wait(&gCond, &gMutex);
+        }
+        if (!gWorkerRunning) {
+            break;
         }
 
-        if (reqId == 0 || sonyFrameworkInvalidateSkipped()) {
-            ALOGV("%s: skip framework invalidate req=%u (hal-only)", __func__, reqId);
-            continue;
-        }
-
-        const int sleepBefore = sleepBeforeOverride >= 0
-                ? sleepBeforeOverride
-                : sonySleepUs("vendor.audio.invalidate_sleep_before", kDefaultSleepBeforeUs);
-        if (sleepBefore > 0) {
-            usleep(static_cast<useconds_t>(sleepBefore));
-        }
-        if (gRequestId.load() != reqId) {
-            ALOGV("%s: coalesced req=%u", __func__, reqId);
+        // Cho co the ngat neu co deadline moi dai hon hoac shutdown
+        const int64_t nowNs = nowMonotonicNs();
+        if (nowNs < gDeadlineNs) {
+            const struct timespec ts = nsToTimespec(gDeadlineNs);
+            pthread_cond_timedwait(&gCond, &gMutex, &ts);
             continue;
         }
 
         AudioFlinger* af = gAudioFlinger;
-        if (af != nullptr) {
-            const bool invalidateAll = gInvalidateAllTracks.exchange(false);
-            ALOGI("%s: invalidate music tracks req=%u all=%d sleep_before=%dus", __func__, reqId,
-                  invalidateAll ? 1 : 0, sleepBefore);
-            af->invalidateMusicStreamsForSonyRouting(invalidateAll);
+        const bool invalidateAll = gInvalidateAllTracks;
+        const int sleepBefore = gLastSleepBeforeUs;
+        gPending = false;
+        gInvalidateAllTracks = false;
+        gDeadlineNs = 0;
+
+        if (af == nullptr || sonyFrameworkInvalidateSkipped()) {
+            ALOGV("%s: skip framework invalidate (hal-only or null af)", __func__);
+            continue;
         }
+
+        pthread_mutex_unlock(&gMutex);
+        ALOGI("%s: invalidate music tracks all=%d sleep_before=%dus", __func__,
+              invalidateAll ? 1 : 0, sleepBefore);
+        af->invalidateMusicStreamsForSonyRouting(invalidateAll);
 
         const int sleepAfter =
                 sonySleepUs("vendor.audio.invalidate_sleep_after", kDefaultSleepAfterUs);
-        if (sleepAfter > 0 && gRequestId.load() == reqId) {
-            usleep(static_cast<useconds_t>(sleepAfter));
+        pthread_mutex_lock(&gMutex);
+        if (sleepAfter > 0 && gWorkerRunning && !gPending) {
+            const struct timespec afterTs =
+                    nsToTimespec(nowMonotonicNs() + static_cast<int64_t>(sleepAfter) * 1000LL);
+            pthread_cond_timedwait(&gCond, &gMutex, &afterTs);
         }
     }
+    pthread_mutex_unlock(&gMutex);
     return nullptr;
 }
 
-void ensureWorkerStarted() {
-    if (gWorkerRunning.exchange(true)) {
+void ensureWorkerStartedLocked() {
+    if (gWorkerStarted) {
         return;
     }
+    ensureCondInitializedLocked();
+    gWorkerRunning = true;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&gWorkerThread, &attr, workerEntry, nullptr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+    const int rc = pthread_create(&gWorkerThread, &attr, workerEntry, nullptr);
     pthread_attr_destroy(&attr);
+    if (rc == 0) {
+        gWorkerStarted = true;
+    } else {
+        gWorkerRunning = false;
+        ALOGE("%s: pthread_create failed: %d", __func__, rc);
+    }
 }
 
 }  // namespace
@@ -111,30 +144,53 @@ void scheduleSonyMusicRoutingInvalidate(AudioFlinger* audioFlinger, bool invalid
     if (audioFlinger == nullptr) {
         return;
     }
+    const int sleepUs = (sleepBeforeUsOverride >= 0)
+            ? sleepBeforeUsOverride
+            : sonySleepUs("vendor.audio.invalidate_sleep_before", kDefaultSleepBeforeUs);
+    const int64_t deadlineNs = nowMonotonicNs() + static_cast<int64_t>(sleepUs) * 1000LL;
+
+    pthread_mutex_lock(&gMutex);
     gAudioFlinger = audioFlinger;
     if (invalidateAll) {
-        gInvalidateAllTracks.store(true);
+        gInvalidateAllTracks = true;
     }
-    if (sleepBeforeUsOverride >= 0) {
-        const int prev = gSleepBeforeUsOverride.load();
-        if (prev < 0 || sleepBeforeUsOverride < prev) {
-            gSleepBeforeUsOverride.store(sleepBeforeUsOverride);
+    if (!gPending) {
+        gPending = true;
+        gDeadlineNs = deadlineNs;
+        gLastSleepBeforeUs = sleepUs;
+    } else {
+        // Giu moc cho dai nhat khi gop yeu cau (tranh 100ms de mat dsee_off=120ms)
+        if (deadlineNs > gDeadlineNs) {
+            gDeadlineNs = deadlineNs;
+            gLastSleepBeforeUs = sleepUs;
         }
     }
-    const uint32_t reqId = gRequestId.fetch_add(1) + 1;
-    gPendingId.store(reqId);
-    ensureWorkerStarted();
-    pthread_mutex_lock(&gMutex);
+    ensureWorkerStartedLocked();
     pthread_cond_signal(&gCond);
     pthread_mutex_unlock(&gMutex);
 }
 
 void shutdownSonyMusicRoutingInvalidate() {
-    gWorkerRunning.store(false);
-    pthread_mutex_lock(&gMutex);
-    pthread_cond_signal(&gCond);
-    pthread_mutex_unlock(&gMutex);
-    gAudioFlinger = nullptr;
+    pthread_t threadToJoin{};
+    bool shouldJoin = false;
+    {
+        pthread_mutex_lock(&gMutex);
+        ensureCondInitializedLocked();
+        gWorkerRunning = false;
+        gPending = false;
+        gInvalidateAllTracks = false;
+        gDeadlineNs = 0;
+        gAudioFlinger = nullptr;
+        shouldJoin = gWorkerStarted;
+        gWorkerStarted = false;
+        threadToJoin = gWorkerThread;
+        pthread_cond_signal(&gCond);
+        pthread_mutex_unlock(&gMutex);
+    }
+    // Doi worker ket thuc han truoc khi huy AudioFlinger de tranh UAF
+    if (shouldJoin) {
+        pthread_join(threadToJoin, nullptr);
+    }
 }
 
 }  // namespace android
