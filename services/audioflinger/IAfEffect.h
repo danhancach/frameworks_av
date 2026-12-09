@@ -168,6 +168,8 @@ public:
                                  bool force = false) REQUIRES(audio_utils::EffectChain_Mutex) = 0;
     virtual status_t setOffloaded_l(bool offloaded, audio_io_handle_t io) = 0;
     virtual bool isOffloaded_l() const = 0;
+    // Tao lai HAL effect instance tren io moi (Dolby pregain observer bind theo io)
+    virtual status_t refreshHalInterface_l(audio_io_handle_t io) = 0;
 
     virtual status_t setAudioSource(audio_source_t source) = 0;
     virtual status_t setMode(audio_mode_t mode) = 0;

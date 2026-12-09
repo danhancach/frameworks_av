@@ -52,6 +52,7 @@
 #include <utils/Log.h>
 
 #include <algorithm>
+#include <cstring>
 
 // ----------------------------------------------------------------------------
 
@@ -587,6 +588,7 @@ EffectModule::EffectModule(const sp<EffectCallbackInterface>& callback, effect_d
     int lStatus;
 
     // create effect engine from effect factory
+    mDeviceId = deviceId;
     mStatus = callback->createEffectHal(
             &desc->uuid, sessionId, deviceId, &mEffectInterface);
     if (mStatus != NO_ERROR) {
@@ -640,11 +642,24 @@ bool EffectModule::updateState_l() {
                    0,
                    mConfig.inputCfg.buffer.frameCount*sizeof(int32_t));
         }
-        if (start_ll() == NO_ERROR) {
-            mState = ACTIVE;
-            startedOrStopped = true;
-        } else {
-            mState = IDLE;
+        {
+            status_t st = start_ll();
+            if (st == NO_ERROR) {
+                mState = ACTIVE;
+                startedOrStopped = true;
+            } else if (isDapEffectModule() || isUpmixEffectModule()) {
+                // Effect Sony co the fail START ngay sau khi effect chain bi move
+                // giua cac playback thread. Giu STARTING de thu lai o buffer sau,
+                // tranh ket trang thai IDLE vinh vien (DAP bi AF skip hoan toan).
+                static uint32_t sStartFailCnt = 0;
+                if (++sStartFailCnt % 100 == 1) {
+                    ALOGE("%s: start_ll failed status=%d (%s), retry in STARTING",
+                          mDescriptor.name, st, strerror(-st));
+                }
+                mState = STARTING;
+            } else {
+                mState = IDLE;
+            }
         }
         break;
     case STOPPING:
@@ -1232,6 +1247,53 @@ void EffectModule::release_l(const std::string& from)
     }
 }
 
+status_t EffectModule::refreshHalInterface_l(audio_io_handle_t io)
+{
+    // Tao lai HAL effect instance de vendor lib dang ky lai observer theo io moi
+    // (Dolby pregain observer bind theo audio io tai thoi diem init).
+    sp<EffectCallbackInterface> callback = getCallback();
+    if (callback == nullptr || mEffectInterface == 0) {
+        return NO_INIT;
+    }
+    {
+        audio_utils::lock_guard _l(mutex());
+        if (mState == ACTIVE || mState == STOPPING) {
+            stop_ll();
+        }
+    }
+    removeEffectFromHal_l();
+    mEffectInterface->close();
+    mEffectInterface.clear();
+
+    sp<EffectHalInterface> newInterface;
+    status_t status = callback->createEffectHal(
+            &mDescriptor.uuid, mSessionId, static_cast<int32_t>(mDeviceId), &newInterface);
+    if (status != NO_ERROR || newInterface == 0) {
+        ALOGE("%s: createEffectHal failed on io %d: %d", __func__, (int)io, status);
+        mStatus = status != NO_ERROR ? status : NO_INIT;
+        return mStatus;
+    }
+    {
+        audio_utils::lock_guard _l(mutex());
+        mEffectInterface = newInterface;
+        mCurrentHalStream = AUDIO_IO_HANDLE_NONE;
+        mStatus = NO_ERROR;
+    }
+    status = init_l();
+    if (status != NO_ERROR) {
+        ALOGE("%s: init_l failed on io %d: %d", __func__, (int)io, status);
+        mStatus = status;
+        return status;
+    }
+    status = configure_l();
+    if (status != NO_ERROR) {
+        ALOGE("%s: configure_l failed on io %d: %d", __func__, (int)io, status);
+        return status;
+    }
+    ALOGI("%s: refreshed DAP hal ctx on io %d", __func__, (int)io);
+    return NO_ERROR;
+}
+
 status_t EffectModule::removeEffectFromHal_l()
 {
     if ((mDescriptor.flags & EFFECT_FLAG_TYPE_MASK) == EFFECT_FLAG_TYPE_PRE_PROC ||
@@ -1633,32 +1695,6 @@ status_t EffectModule::setOffloaded_l(bool offloaded, audio_io_handle_t io)
         mOffloaded = false;
     }
     ALOGV("%s offloaded %d io %d status %d", __func__, offloaded, io, status);
-    return status;
-}
-
-status_t EffectModule::sendOffloadForPregain_l(audio_io_handle_t io)
-{
-    audio_utils::lock_guard _l(mutex());
-    if (mStatus != NO_ERROR) {
-        return mStatus;
-    }
-    if (mEffectInterface == nullptr) {
-        return NO_INIT;
-    }
-    effect_offload_param_t cmd = {};
-    cmd.isOffload = 0;
-    cmd.ioHandle = io;
-    status_t cmdStatus = NO_ERROR;
-    uint32_t size = sizeof(status_t);
-    status_t status = mEffectInterface->command(EFFECT_CMD_OFFLOAD,
-                                                sizeof(effect_offload_param_t),
-                                                &cmd,
-                                                &size,
-                                                &cmdStatus);
-    if (status == NO_ERROR) {
-        status = cmdStatus;
-    }
-    ALOGV("%s() io=%d status=%d", __func__, io, status);
     return status;
 }
 
@@ -4096,30 +4132,6 @@ void DeviceEffectProxy::ProxyCallback::onEffectDisable(
         return;
     }
     effect->stop_l();
-}
-
-void restartGlobalDapEffectForPregain(const sp<IAfEffectModule>& effect,
-                                      const sp<IAfEffectChain>& mixChain,
-                                      const sp<IAfPlaybackThread>& hostThread) {
-    if (effect == nullptr || mixChain == nullptr || hostThread == nullptr) {
-        return;
-    }
-    // Read thread state while caller holds PlaybackThread::mutex().
-    const AudioDeviceTypeAddrVector devices = hostThread->outDeviceTypeAddrs();
-    const audio_io_handle_t io = hostThread->id();
-
-    EffectModule* module = static_cast<EffectModule*>(effect.get());
-    audio_utils::lock_guard chainLock(mixChain->mutex());
-    // Stock: DISABLE → OFFLOAD(track io) → SET_CONFIG → SET_DEVICE → SET_CONFIG → ENABLE.
-    // DAP descriptor lacks EFFECT_FLAG_OFFLOAD_SUPPORTED so setOffloaded_l() skips OFFLOAD;
-    // vendor libswdap needs OFFLOAD to bind global DAP for PregainSynchronizer.
-    module->stop_l();
-    module->sendOffloadForPregain_l(io);
-    module->configure_l();
-    module->setDevices(devices);
-    module->configure_l();
-    module->start_l();
-    ALOGV("%s() DAP preg prep on track io=%d", __func__, io);
 }
 
 } // namespace android

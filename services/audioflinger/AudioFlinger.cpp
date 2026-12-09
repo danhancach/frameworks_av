@@ -5039,6 +5039,27 @@ status_t AudioFlinger::moveEffectChain_ll(audio_session_t sessionId,
         }
         removed.push_back(effect);
         status = dstThread->addEffect_ll(effect);
+        if (status == NO_ERROR && srcThread != nullptr && dstThread != nullptr
+                && srcThread != dstThread
+                && audio_is_global_session(sessionId)
+                && EffectDapController::isDapEffect(effect)) {
+            // DAP global: vendor pregain observer bind theo io, phai tao lai HAL ctx
+            if (sp<IAfEffectChain> ec = effect->getCallback()->chain().promote()) {
+                status_t refreshStatus = NO_ERROR;
+                {
+                    audio_utils::lock_guard _cl(ec->mutex());
+                    refreshStatus = effect->refreshHalInterface_l(dstThread->id());
+                }
+                if (refreshStatus == NO_ERROR) {
+                    effect->setDevices(dstThread->outDeviceTypeAddrs());
+                    effect->setInputDevice(dstThread->inDeviceTypeAddr());
+                    effect->setMode(getMode());
+                } else {
+                    ALOGW("%s: refreshHalInterface_l failed for effect %p: %d",
+                            __func__, effect.get(), refreshStatus);
+                }
+            }
+        }
         if (status != NO_ERROR) {
             errorString = StringPrintf(
                     "cannot add effect %p to destination thread", effect.get());

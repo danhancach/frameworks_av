@@ -29,6 +29,7 @@ public:
 
     static bool isMusicListenerEffect(const sp<IAfEffectBase>& effect);
     static bool isDlbVolumeListenerEffect(const sp<IAfEffectBase>& effect);
+    static bool isDapEffect(const sp<IAfEffectBase>& effect);
 
     void effectCreated(const sp<IAfEffectModule>& effect, const sp<IAfThreadBase>& thread);
     void effectReleased(const sp<IAfEffectModule>& effect);
@@ -44,14 +45,9 @@ public:
     void onSomcAppLists(const char* prioritizedApps, const char* excludedApps);
     void onSomcPrioritizedApps(const char* prioritizedApps);
     void onSomcExcludedApps(const char* excludedApps);
-    bool requestPregainPrep();
     sp<IAfEffectModule> globalDapEffect();
-    void preparePregainForMusicListener(const sp<IAfPlaybackThread>& mlThread);
     void onGlobalMixChainAttached(const sp<IAfPlaybackThread>& thread,
                                   const sp<IAfEffectChain>& chain);
-    void finishDapRestartOnHostThread();
-    bool consumePendingMlVolumeResync(const sp<IAfPlaybackThread>& thread);
-    bool runPendingDapPregainOnMixThread(const sp<IAfPlaybackThread>& mixThread);
 
     void startPropertyWatcher();
     void stopPropertyWatcher();
@@ -60,7 +56,6 @@ public:
 private:
     EffectDapController();
 
-    static bool isDapEffect(const sp<IAfEffectBase>& effect);
     static bool isUpmixEffect(const sp<IAfEffectBase>& effect);
     void updateEffectPriority_l();
     bool queryHalUpmixSupported(bool* outSupported) const;
@@ -73,13 +68,6 @@ private:
     bool consumeInvalidateAfterUnlock_l();
     void runAfterRoutingUpdate(bool shouldInvalidate, int sleepBeforeUsOverride = -1);
     void finishUpmixPriorityRefresh(uid_t expectedUid, const std::string& expectedPkg);
-    void finishDapRestartForPregain_l();
-    void executePregainPrep_l(const sp<IAfPlaybackThread>& mlThread);
-    void runPregainPrepSync(const sp<IAfPlaybackThread>& mlThread,
-                             const sp<IAfPlaybackThread>& dapThread);
-    void runDeferredPregainPrep();
-    bool consumePendingDapPregPrep_l(const sp<IAfPlaybackThread>& thread);
-    void onDapPregPrepComplete_l();
 
     void connectDmsIfNeeded(const sp<IAfThreadBase>& thread);
     void applyDapParamUpdate_l(const std::vector<uint8_t>& params);
@@ -91,6 +79,7 @@ private:
     std::unique_ptr<EffectDapDmsClient> mDmsClient;
 
     sp<IAfEffectModule> mDapEffect;
+    audio_io_handle_t mLastPregainSeedIo = AUDIO_IO_HANDLE_NONE;
     sp<IAfEffectModule> mUpmixEffect;
     int mUpmixHeadphoneMode = 0;
     bool m360raContents = false;
@@ -100,10 +89,6 @@ private:
     std::vector<std::string> mPrioritizedApps;
     std::vector<std::string> mExcludedApps;
     wp<IAfPlaybackThread> mDapPlaybackThread;
-    wp<IAfPlaybackThread> mPendingMlVolumeResync;
-    wp<IAfPlaybackThread> mPendingMlPregPrep;
-    wp<IAfPlaybackThread> mPendingDapPregPrep;
-    wp<IAfPlaybackThread> mPendingMlForResync;
     mutable Mutex mLock;
     bool mBypassed = true;
     bool mDolbyHalOn = false;
@@ -113,7 +98,6 @@ private:
     bool mEffectiveDseeRoute = false;
     bool mEffectiveRoutingInitialized = false;
     bool mInvalidateMusicAfterUnlock = false;
-    nsecs_t mLastPregPrepNs = 0;
 
     std::atomic<bool> mPropWatchRunning{false};
     bool mPropWatchStarted = false;

@@ -1659,8 +1659,6 @@ sp<IAfEffectHandle> ThreadBase::createEffect_l(
     sp<IAfEffectChain> chain;
     bool chainCreated = false;
     bool effectCreated = false;
-    bool pregPrepNeeded = false;
-    sp<IAfPlaybackThread> mlForPregPrep;
     audio_unique_id_t effectId = AUDIO_UNIQUE_ID_USE_UNSPECIFIED;
 
     lStatus = initCheck();
@@ -1711,11 +1709,6 @@ sp<IAfEffectHandle> ThreadBase::createEffect_l(
             if (EffectDapController::instance() != nullptr) {
                 EffectDapController::instance()->effectCreated(
                         effect, sp<IAfThreadBase>::fromExisting(this));
-                if (effectCreated &&
-                        EffectDapController::isDlbVolumeListenerEffect(effect)) {
-                    pregPrepNeeded = true;
-                    mlForPregPrep = asIAfPlaybackThread();
-                }
             }
         }
         if (effect->isHapticGenerator()) {
@@ -1740,10 +1733,6 @@ sp<IAfEffectHandle> ThreadBase::createEffect_l(
         if (enabled != NULL) {
             *enabled = (int)effect->isEnabled();
         }
-    }
-
-    if (pregPrepNeeded && EffectDapController::instance() != nullptr) {
-        EffectDapController::instance()->preparePregainForMusicListener(mlForPregPrep);
     }
 
 Exit:
@@ -4410,13 +4399,6 @@ NO_THREAD_SAFETY_ANALYSIS  // manual locking of AudioFlinger
             }
         } // mutex() scope ends
 
-        // DAP pregain restart must run after prepareTracks_l() releases mutex():
-        // prepareDapPregainForTrackThread() locks PlaybackThread::mutex(); calling it from
-        // inside prepareTracks_l() deadlocks (recursive ThreadBase_Mutex abort).
-        if (EffectDapController* ctrl = EffectDapController::instance(); ctrl != nullptr) {
-            ctrl->runPendingDapPregainOnMixThread(asIAfPlaybackThread());
-        }
-
         if (mBytesRemaining == 0) {
             mCurrentWriteLength = 0;
             if (mMixerStatus == MIXER_TRACKS_READY) {
@@ -6599,11 +6581,6 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
     if (fastTracks > 0) {
         mixerStatus = MIXER_TRACKS_READY;
     }
-    if (EffectDapController* ctrl = EffectDapController::instance(); ctrl != nullptr) {
-        if (ctrl->consumePendingMlVolumeResync(asIAfPlaybackThread())) {
-            resyncActiveTrackEffectVolumes_l();
-        }
-    }
     return mixerStatus;
 }
 
@@ -6612,55 +6589,6 @@ uint32_t PlaybackThread::trackCountForUid_l(uid_t uid) const
 {
     return std::count_if(mTracks.begin(), mTracks.end(),
             [uid](const auto& track) { return track->uid() == uid; });
-}
-
-void PlaybackThread::prepareDapPregainForTrackThread(
-        const sp<IAfPlaybackThread>& trackThread) {
-    audio_utils::lock_guard _l(mutex());
-    EffectDapController* ctrl = EffectDapController::instance();
-    if (ctrl == nullptr) {
-        return;
-    }
-    const sp<IAfEffectModule> dap = ctrl->globalDapEffect();
-    const sp<IAfEffectChain> mixChain = getEffectChain_l(AUDIO_SESSION_OUTPUT_MIX);
-    const sp<IAfPlaybackThread> ioThread =
-            trackThread != nullptr ? trackThread : asIAfPlaybackThread();
-    if (dap == nullptr || mixChain == nullptr || ioThread == nullptr) {
-        ALOGW("%s() skip mix io=%d track io=%d dap=%p mixChain=%p", __func__, id(),
-                ioThread != nullptr ? ioThread->id() : -1, dap.get(), mixChain.get());
-        return;
-    }
-    restartGlobalDapEffectForPregain(dap, mixChain, ioThread);
-    ctrl->finishDapRestartOnHostThread();
-    ALOGV("%s() track io=%d mix io=%d", __func__, ioThread->id(), id());
-}
-
-void PlaybackThread::prepareDapPregainResyncVolumes() {
-    audio_utils::lock_guard _l(mutex());
-    resyncActiveTrackEffectVolumes_l();
-}
-
-void PlaybackThread::resyncActiveTrackEffectVolumes_l() {
-    const float scaleTo8_24 =
-            static_cast<float>(MAX_GAIN_INT) * static_cast<float>(MAX_GAIN_INT);
-    for (const sp<IAfTrackBase>& trackBase : mActiveTracks) {
-        const sp<IAfTrack> track = trackBase->asIAfTrack();
-        if (track == nullptr) {
-            continue;
-        }
-        float left = 0.f;
-        float right = 0.f;
-        track->getFinalVolume(&left, &right);
-        if (left <= 0.f && right <= 0.f) {
-            continue;
-        }
-        uint32_t vl = static_cast<uint32_t>(scaleTo8_24 * left);
-        uint32_t vr = static_cast<uint32_t>(scaleTo8_24 * right);
-        sp<IAfEffectChain> chain = getEffectChain_l(track->sessionId());
-        if (chain != nullptr) {
-            chain->setVolume(&vl, &vr, true /* force */);
-        }
-    }
 }
 
 bool PlaybackThread::IsTimestampAdvancing::check(AudioStreamOut* output)

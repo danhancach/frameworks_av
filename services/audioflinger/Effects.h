@@ -226,7 +226,7 @@ public:
 
     status_t setOffloaded_l(bool offloaded, audio_io_handle_t io) final
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
-    status_t sendOffloadForPregain_l(audio_io_handle_t io)
+    status_t refreshHalInterface_l(audio_io_handle_t io) final
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
     bool isOffloaded_l() const final
             REQUIRES(audio_utils::EffectChain_Mutex) EXCLUDES_EffectBase_Mutex;
@@ -292,6 +292,7 @@ private:
     bool     mOffloaded;            // effect is currently offloaded to the audio DSP
     // effect has been added to this HAL input stream
     audio_io_handle_t mCurrentHalStream = AUDIO_IO_HANDLE_NONE;
+    audio_port_handle_t mDeviceId = AUDIO_PORT_HANDLE_NONE;
     bool     mIsOutput;             // direction of the AF thread
 
     bool    mSupportsFloat;         // effect supports float processing
@@ -922,9 +923,5 @@ private:
     struct audio_port_config mDevicePort = { .id = AUDIO_PORT_HANDLE_NONE };
     const bool mNotifyFramesProcessed;
 };
-
-void restartGlobalDapEffectForPregain(const sp<IAfEffectModule>& effect,
-                                      const sp<IAfEffectChain>& mixChain,
-                                      const sp<IAfPlaybackThread>& hostThread);
 
 } // namespace android

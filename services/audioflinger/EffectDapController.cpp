@@ -27,7 +27,6 @@ namespace android {
 namespace {
 
 constexpr const char* kDolbyEnabledProp = "persist.audio.dolby.enabled";
-constexpr nsecs_t kPregPrepMinIntervalNs = 50 * 1000000LL; // 50 ms debounce
 
 void* dolbyPropertyWatchEntry(void* /*arg*/) {
     ALOGI("sony dolby bypass watcher started");
@@ -492,106 +491,27 @@ bool EffectDapController::isDlbVolumeListenerEffect(const sp<IAfEffectBase>& eff
             || memcmp(&uuid, &kNotificationListenerUuid, sizeof(effect_uuid_t)) == 0;
 }
 
-bool EffectDapController::requestPregainPrep() {
-    const nsecs_t now = systemTime();
-    Mutex::Autolock _l(mLock);
-    if (mLastPregPrepNs != 0 && (now - mLastPregPrepNs) < kPregPrepMinIntervalNs) {
-        return false;
-    }
-    mLastPregPrepNs = now;
-    return true;
-}
-
 sp<IAfEffectModule> EffectDapController::globalDapEffect() {
     Mutex::Autolock _l(mLock);
     return mDapEffect;
 }
 
-void EffectDapController::executePregainPrep_l(const sp<IAfPlaybackThread>& mlThread) {
-    sp<IAfPlaybackThread> dapThread = mDapPlaybackThread.promote();
-    if (dapThread == nullptr || mDapEffect == nullptr) {
+namespace {
+
+void pushDevicesToDapEffect(const sp<IAfEffectModule>& effect,
+                            const sp<IAfPlaybackThread>& thread,
+                            const char* caller) {
+    if (effect == nullptr || thread == nullptr) {
         return;
     }
-    mPendingDapPregPrep = dapThread;
-    if (mlThread != nullptr) {
-        mPendingMlForResync = mlThread;
+    const AudioDeviceTypeAddrVector devices = thread->outDeviceTypeAddrs();
+    if (!devices.empty()) {
+        effect->setDevices(devices);
     }
-    ALOGV("%s() scheduled on mix io=%d", __func__, dapThread->id());
+    ALOGI("%s() pushed %zu devices to DAP", caller, devices.size());
 }
 
-void EffectDapController::runPregainPrepSync(const sp<IAfPlaybackThread>& mlThread,
-        const sp<IAfPlaybackThread>& dapThread) {
-    dapThread->prepareDapPregainForTrackThread(mlThread);
-    if (mlThread != nullptr) {
-        mlThread->prepareDapPregainResyncVolumes();
-        ALOGI("%s() mix io=%d track io=%d", __func__, dapThread->id(), mlThread->id());
-    }
-}
-
-void EffectDapController::onDapPregPrepComplete_l() {
-    sp<IAfPlaybackThread> mlThread = mPendingMlForResync.promote();
-    if (mlThread == nullptr) {
-        return;
-    }
-    mPendingMlVolumeResync = mlThread;
-    mPendingMlForResync.clear();
-}
-
-bool EffectDapController::runPendingDapPregainOnMixThread(
-        const sp<IAfPlaybackThread>& mixThread) {
-    sp<IAfPlaybackThread> trackThread;
-    {
-        Mutex::Autolock _l(mLock);
-        if (!consumePendingDapPregPrep_l(mixThread)) {
-            return false;
-        }
-        trackThread = mPendingMlForResync.promote();
-    }
-    mixThread->prepareDapPregainForTrackThread(trackThread);
-    Mutex::Autolock _l(mLock);
-    onDapPregPrepComplete_l();
-    return true;
-}
-
-void EffectDapController::preparePregainForMusicListener(
-        const sp<IAfPlaybackThread>& mlThread) {
-    if (mlThread == nullptr) {
-        return;
-    }
-    sp<IAfPlaybackThread> dapThread;
-    {
-        Mutex::Autolock _l(mLock);
-        dapThread = mDapPlaybackThread.promote();
-        if (dapThread == nullptr || mDapEffect == nullptr) {
-            mPendingMlPregPrep = mlThread;
-            ALOGI("%s() deferred until global DAP bound", __func__);
-            return;
-        }
-    }
-    if (!requestPregainPrep()) {
-        return;
-    }
-    runPregainPrepSync(mlThread, dapThread);
-}
-
-void EffectDapController::runDeferredPregainPrep() {
-    sp<IAfPlaybackThread> mlThread;
-    {
-        Mutex::Autolock _l(mLock);
-        mlThread = mPendingMlPregPrep.promote();
-        if (mlThread == nullptr || mDapEffect == nullptr ||
-                mDapPlaybackThread.promote() == nullptr) {
-            return;
-        }
-        mPendingMlPregPrep.clear();
-    }
-    if (!requestPregainPrep()) {
-        return;
-    }
-    ALOGV("%s() running deferred ML preg prep", __func__);
-    Mutex::Autolock _l(mLock);
-    executePregainPrep_l(mlThread);
-}
+} // namespace
 
 void EffectDapController::onGlobalMixChainAttached(
         const sp<IAfPlaybackThread>& thread,
@@ -599,65 +519,35 @@ void EffectDapController::onGlobalMixChainAttached(
     if (thread == nullptr || chain == nullptr) {
         return;
     }
+    sp<IAfEffectModule> dapEffect;
     const sp<IAfThreadBase> threadBase = thread;
+    bool shouldSeedVolume = false;
     {
         Mutex::Autolock _l(mLock);
         mDapPlaybackThread = thread;
+        const audio_io_handle_t io = thread->id();
+        if (mLastPregainSeedIo != io) {
+            mLastPregainSeedIo = io;
+            shouldSeedVolume = true;
+        }
         for (size_t i = 0; i < chain->numberOfEffects(); ++i) {
             const sp<IAfEffectModule> effect = chain->getEffectModule(i);
             if (isDapEffect(effect)) {
                 mDapEffect = effect;
+                dapEffect = effect;
                 ALOGI("%s() global DAP bound to playback thread", __func__);
                 break;
             }
         }
     }
+    // Day thiet bi output hien tai xuong DAP ngay khi gan chain global
+    pushDevicesToDapEffect(dapEffect, thread, __func__);
     connectDmsIfNeeded(threadBase);
-    runDeferredPregainPrep();
-}
-
-void EffectDapController::finishDapRestartOnHostThread() {
-    Mutex::Autolock _l(mLock);
-    finishDapRestartForPregain_l();
-}
-
-void EffectDapController::finishDapRestartForPregain_l() {
-    if (mDapEffect == nullptr) {
-        return;
+    if (shouldSeedVolume) {
+        // Seed pregain ngay khi DAP duoc attach (boot, chua phat nhac)
+        audio_utils::lock_guard _cl(chain->mutex());
+        chain->resetVolume_l();
     }
-    // Khong gui SKIP_HARD_BYPASS/SET_BYPASS — libswdap DlbEffectContext khong
-    // nhan 0x10005/0x1000a (chi spam "unknown parameter"). Bypass qua HAL.
-    char value[PROPERTY_VALUE_MAX] = {};
-    property_get(kDolbyEnabledProp, value, "0");
-    const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
-    if (dolbyOn) {
-        setBypass_l(false);
-    }
-}
-
-bool EffectDapController::consumePendingMlVolumeResync(
-        const sp<IAfPlaybackThread>& thread) {
-    sp<IAfPlaybackThread> pending;
-    {
-        Mutex::Autolock _l(mLock);
-        pending = mPendingMlVolumeResync.promote();
-        if (pending == nullptr || pending.get() != thread.get()) {
-            return false;
-        }
-        mPendingMlVolumeResync.clear();
-    }
-    ALOGV("%s() ML volume resync on mixer frame", __func__);
-    return true;
-}
-
-bool EffectDapController::consumePendingDapPregPrep_l(
-        const sp<IAfPlaybackThread>& thread) {
-    sp<IAfPlaybackThread> pending = mPendingDapPregPrep.promote();
-    if (pending == nullptr || pending.get() != thread.get()) {
-        return false;
-    }
-    mPendingDapPregPrep.clear();
-    return true;
 }
 
 void EffectDapController::effectCreated(const sp<IAfEffectModule>& effect,
@@ -678,6 +568,7 @@ void EffectDapController::effectCreated(const sp<IAfEffectModule>& effect,
         return;
     }
     bool isNew = false;
+    sp<IAfPlaybackThread> playbackThread;
     {
         Mutex::Autolock _l(mLock);
         isNew = (mDapEffect != effect);
@@ -686,19 +577,19 @@ void EffectDapController::effectCreated(const sp<IAfEffectModule>& effect,
             mBypassed = true;
         }
         if (thread != nullptr && effect->sessionId() == AUDIO_SESSION_OUTPUT_MIX) {
-            mDapPlaybackThread = thread->asIAfPlaybackThread();
+            playbackThread = thread->asIAfPlaybackThread();
+            mDapPlaybackThread = playbackThread;
         }
     }
     ALOGI("%s() DAP effect %s %p session=%d", __func__, isNew ? "created" : "reattached",
             effect.get(), effect->sessionId());
+    if (playbackThread != nullptr) {
+        pushDevicesToDapEffect(effect, playbackThread, __func__);
+    }
     connectDmsIfNeeded(thread);
-    const bool isGlobalDap = effect->sessionId() == AUDIO_SESSION_OUTPUT_MIX;
     {
         Mutex::Autolock _l(mLock);
         updateBypassFromProperty_l();
-    }
-    if (isGlobalDap) {
-        runDeferredPregainPrep();
     }
 }
 
@@ -771,7 +662,6 @@ void EffectDapController::updateBypassFromDolbyHalState(bool dolbyOn) {
 }
 
 void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
-    bool finishDap = false;
     bool shouldInvalidate = false;
     {
         Mutex::Autolock _l(mLock);
@@ -786,7 +676,6 @@ void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
         if (halChanged && dolbyOn) {
             // Routing stays on deep_buffer but PAL may latch DSEE on the open stream.
             mInvalidateMusicAfterUnlock = true;
-            finishDap = true;
         }
         updateBypassFromProperty_l();
         shouldInvalidate = consumeInvalidateAfterUnlock_l();
@@ -795,10 +684,6 @@ void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
             ? property_get_int32("vendor.audio.invalidate_sleep_dsee_on", 50000)
             : property_get_int32("vendor.audio.invalidate_sleep_dsee_off", 120000);
     runAfterRoutingUpdate(shouldInvalidate, dseeSleepUs);
-    if (finishDap) {
-        Mutex::Autolock _l(mLock);
-        finishDapRestartForPregain_l();
-    }
 }
 
 void EffectDapController::finishRoutingUpdate_l(bool dolbyOn) {
