@@ -20,7 +20,10 @@
 //#define LOG_NDEBUG 0
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <vector>
 
 #include <audio_utils/primitives.h>
 #include <error/expected_utils.h>
@@ -186,7 +189,29 @@ status_t EffectHalAidl::setOutBuffer(const sp<EffectBufferHalInterface>& buffer)
 // write to input FMQ here, wait for statusMQ STATUS_OK, and read from output FMQ
 status_t EffectHalAidl::process() {
     State state = State::INIT;
-    if (mConversion->isBypassing() || !mEffect->getState(&state).isOk() ||
+    bool stateOk = mEffect->getState(&state).isOk();
+    if (!mConversion->isBypassing() && stateOk && state == State::IDLE && mEffectName == "DAP") {
+        // Thu tu khoi phuc START cho DAP neu bi ket o IDLE sau move chain (gioi han 1 lan/s)
+        static std::atomic<int64_t> sLastStartNs{-1000000000LL};
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t prevNs = sLastStartNs.load(std::memory_order_relaxed);
+        if (nowNs - prevNs >= 1000000000LL &&
+            sLastStartNs.compare_exchange_strong(prevNs, nowNs)) {
+            auto st = mEffect->command(CommandId::START);
+            State after = State::INIT;
+            const bool afterOk = mEffect->getState(&after).isOk();
+            ALOGI("%s self-heal START status=%d(%s) desc=%s stateAfter=%s",
+                  mEffectName.c_str(), st.getStatus(), st.getMessage(),
+                  st.getDescription().c_str(),
+                  afterOk ? aidl::android::hardware::audio::effect::toString(after).c_str()
+                          : "ERR");
+            if (st.isOk() && afterOk) {
+                state = after;
+            }
+        }
+    }
+    if (mConversion->isBypassing() || !stateOk ||
         (state != State::PROCESSING && state != State::DRAINING)) {
         ALOGI("%s skipping process because it's %s", mEffectName.c_str(),
               mConversion->isBypassing()
