@@ -1935,6 +1935,7 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
     if (ioHandle == AUDIO_IO_HANDLE_NONE) {
         status_t final_result = NO_INIT;
         bool sonyRoutingChanged = false;
+        bool effectPriorityListsChanged = false;
         {
         audio_utils::lock_guard _l(mutex());
         // result will remain NO_INIT if no audio device is present
@@ -2036,6 +2037,12 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
                 }
             }
         }
+        if (strstr(filteredKeyValuePairs.c_str(),
+                   "audio_playback_effect_supported_apps_exclude_preset") != nullptr ||
+                strstr(filteredKeyValuePairs.c_str(),
+                       "audio_playback_effect_supported_apps_user_registed") != nullptr) {
+            effectPriorityListsChanged = true;
+        }
         if (sonyRoutingChanged) {
             sonyApplySonyRoutingHalState(filteredKeyValuePairs.c_str());
             if (sonyShouldScheduleMusicInvalidate(filteredKeyValuePairs.c_str())) {
@@ -2043,6 +2050,11 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
                 scheduleSonyMusicRoutingInvalidate(
                         this, sonyNeedsFullMusicInvalidate(filteredKeyValuePairs.c_str()),
                         sonyInvalidateSleepBeforeUs(filteredKeyValuePairs.c_str()));
+            }
+        }
+        if (effectPriorityListsChanged) {
+            if (EffectDapController* ctrl = EffectDapController::instance()) {
+                ctrl->onEffectPriorityListsChanged();
             }
         }
         return final_result;

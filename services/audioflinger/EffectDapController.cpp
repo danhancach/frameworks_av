@@ -284,12 +284,13 @@ bool EffectDapController::queryHalUpmixSupported(bool* outSupported) const {
 }
 
 void EffectDapController::finishUpmixPriorityRefresh(uid_t expectedUid,
-                                                     const std::string& expectedPkg) {
+                                                     const std::string& expectedPkg,
+                                                     bool forceHalQuery) {
     bool needHalQuery = false;
     bool shouldInvalidate = false;
     {
         Mutex::Autolock _l(mLock);
-        if (isPlayingPkgPrioritized_l()) {
+        if (!forceHalQuery && isPlayingPkgPrioritized_l()) {
             ALOGI("%s: Upmix Supported Pkg status cached: prioritized list", __func__);
             mUpmixSupportedPkg = true;
             updateEffectPriority_l();
@@ -461,6 +462,24 @@ void EffectDapController::onSomcAppLists(const char* prioritizedApps, const char
               pkgName.empty() ? "(none)" : pkgName.c_str());
     }
     finishUpmixPriorityRefresh(uid, pkgName);
+}
+
+void EffectDapController::onEffectPriorityListsChanged() {
+    // HAL da cap nhat danh sach (dev->setParameters chay truoc); doc lai trang thai pkg dang phat
+    uid_t uid = static_cast<uid_t>(-1);
+    std::string pkgName;
+    {
+        Mutex::Autolock _l(mLock);
+        uid = mPlayingPkgUid;
+        pkgName = mPlayingPkgName;
+    }
+    if (uid == static_cast<uid_t>(-1)) {
+        ALOGI("%s: no playing pkg, skip refresh", __func__);
+        return;
+    }
+    ALOGI("%s: refresh priority for uid=%u pkg=%s", __func__, uid,
+          pkgName.empty() ? "(unknown)" : pkgName.c_str());
+    finishUpmixPriorityRefresh(uid, pkgName, true);
 }
 
 bool EffectDapController::isMusicListenerEffect(const sp<IAfEffectBase>& effect) {

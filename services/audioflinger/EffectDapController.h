@@ -45,6 +45,8 @@ public:
     void onSomcAppLists(const char* prioritizedApps, const char* excludedApps);
     void onSomcPrioritizedApps(const char* prioritizedApps);
     void onSomcExcludedApps(const char* excludedApps);
+    // SE doi danh sach app uu tien (exclude/user): refresh ngay ca khi cung pkg dang phat.
+    void onEffectPriorityListsChanged();
     sp<IAfEffectModule> globalDapEffect();
     void onGlobalMixChainAttached(const sp<IAfPlaybackThread>& thread,
                                   const sp<IAfEffectChain>& chain);
@@ -67,7 +69,8 @@ private:
     void finishRoutingUpdate_l(bool dolbyOn);
     bool consumeInvalidateAfterUnlock_l();
     void runAfterRoutingUpdate(bool shouldInvalidate, int sleepBeforeUsOverride = -1);
-    void finishUpmixPriorityRefresh(uid_t expectedUid, const std::string& expectedPkg);
+    void finishUpmixPriorityRefresh(uid_t expectedUid, const std::string& expectedPkg,
+                                    bool forceHalQuery = false);
 
     void connectDmsIfNeeded(const sp<IAfThreadBase>& thread);
     void applyDapParamUpdate_l(const std::vector<uint8_t>& params);
