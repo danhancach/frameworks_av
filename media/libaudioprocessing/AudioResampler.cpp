@@ -31,6 +31,9 @@
 #include "AudioResamplerCubic.h"
 #include "AudioResamplerDyn.h"
 
+extern "C" android::AudioResampler* sony_dsee_resampler_new(
+        int inChannelCount, int32_t sampleRate);
+
 #ifdef __arm__
     // bug 13102576
     //#define ASM_ARM_RESAMP1 // enable asm optimisation for ResamplerOrder1
@@ -94,6 +97,7 @@ bool AudioResampler::qualityIsSupported(src_quality quality)
     case DYN_LOW_QUALITY:
     case DYN_MED_QUALITY:
     case DYN_HIGH_QUALITY:
+    case DSEE_QUALITY:
         return true;
     default:
         return false;
@@ -141,6 +145,8 @@ uint32_t AudioResampler::qualityMHz(src_quality quality)
         return 6;
     case DYN_HIGH_QUALITY:
         return 12;
+    case DSEE_QUALITY:
+        return 42;
     }
 }
 
@@ -150,6 +156,29 @@ static uint32_t currentMHz = 0;
 
 AudioResampler* AudioResampler::create(audio_format_t format, int inChannelCount,
         int32_t sampleRate, src_quality quality) {
+
+    if (quality == DSEE_QUALITY) {
+        if (format == AUDIO_FORMAT_PCM_FLOAT) {
+            AudioResampler* dsee = nullptr;
+            pthread_mutex_lock(&mutex);
+            const uint32_t newMHz = currentMHz + qualityMHz(DSEE_QUALITY);
+            if (newMHz <= maxMHz) {
+                dsee = sony_dsee_resampler_new(inChannelCount, sampleRate);
+                if (dsee != nullptr) {
+                    currentMHz = newMHz;
+                }
+            }
+            pthread_mutex_unlock(&mutex);
+            if (dsee != nullptr) {
+                return dsee;
+            }
+            ALOGW("DSEE khong tao duoc (sr=%d), fallback mac dinh", sampleRate);
+        } else {
+            ALOGW("DSEE_QUALITY chi ho tro PCM_FLOAT (nhan fmt=%#x), fallback mac dinh",
+                    format);
+        }
+        quality = DEFAULT_QUALITY;
+    }
 
     bool atFinalQuality;
     if (quality == DEFAULT_QUALITY) {
@@ -313,6 +342,9 @@ void AudioResampler::reset() {
     mInputIndex = 0;
     mPhaseFraction = 0;
     mBuffer.frameCount = 0;
+}
+
+void AudioResampler::setParameter(int /*name*/, int /*value*/) {
 }
 
 // ----------------------------------------------------------------------------

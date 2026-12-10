@@ -167,25 +167,53 @@ void sonyDolbyAdjustOutputFlags(const SonyRoutingSnapshot& snapshot, audio_strea
     }
 
     const audio_output_flags_t before = *flags;
-    if (useDolbyRouting || use360RaRouting) {
-        // Dolby / 360 upmix: mixer path (DAP tren deep-buffer/PRIMARY; game giu
-        // FAST|RAW + libswgamedap — KHONG ep DEEP_BUFFER).
-        *flags = static_cast<audio_output_flags_t>(
-                *flags & ~(AUDIO_OUTPUT_FLAG_DIRECT | AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD |
-                           AUDIO_OUTPUT_FLAG_HW_AV_SYNC));
-    } else if (useDseeRouting) {
-        // DSEE: direct_pcm when Sony effect wins (or Dolby off).
-        *flags = static_cast<audio_output_flags_t>(
-                (*flags & ~(AUDIO_OUTPUT_FLAG_DEEP_BUFFER |
-                            AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD |
-                            AUDIO_OUTPUT_FLAG_HW_AV_SYNC)) |
-                AUDIO_OUTPUT_FLAG_DIRECT);
-    }
+    // Dolby / 360 upmix / DSEE: giu mixer path (deep-buffer/PRIMARY; game giu
+    // FAST|RAW + libswgamedap). Stock pdx237 xu ly DSEE trong PAL va chi dung
+    // low-latency/deep-buffer; ep DIRECT day seek vao PCM_OFFLOAD + graph_flush.
+    *flags = static_cast<audio_output_flags_t>(
+            *flags & ~(AUDIO_OUTPUT_FLAG_DIRECT | AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD |
+                       AUDIO_OUTPUT_FLAG_HW_AV_SYNC));
 
     ALOGI("%s() dolby=%d dsee=%d sony_wins=%d dsee_route=%d dolby_route=%d 360ra_route=%d flags 0x%x -> 0x%x",
           __func__, snapshot.dolbyEnabled ? 1 : 0, snapshot.dseeEnabled ? 1 : 0,
           snapshot.sonyWinsOverDolby ? 1 : 0, useDseeRouting ? 1 : 0,
           useDolbyRouting ? 1 : 0, use360RaRouting ? 1 : 0, before, *flags);
+}
+
+namespace {
+bool sonyDseeHiresDevice(audio_devices_t device) {
+    switch (device & AUDIO_DEVICE_OUT_ALL) {
+        case AUDIO_DEVICE_OUT_WIRED_HEADSET:
+        case AUDIO_DEVICE_OUT_WIRED_HEADPHONE:
+        case AUDIO_DEVICE_OUT_LINE:
+        case AUDIO_DEVICE_OUT_USB_DEVICE:
+        case AUDIO_DEVICE_OUT_USB_HEADSET:
+        case AUDIO_DEVICE_OUT_USB_ACCESSORY:
+            return true;
+        default:
+            return false;
+    }
+}
+}  // namespace
+
+/* DSEE can 192 kHz: mo output o 192k/FLOAT ngay tu dau de AudioFlinger
+   resample truoc khi vao PAL (khong switch stream giua luc phat). */
+void sonyDseeAdjustOutputConfig(AudioPolicyClientInterface* client, audio_stream_type_t stream,
+                                audio_devices_t device, audio_config_t* config) {
+    if (config == nullptr || stream != AUDIO_STREAM_MUSIC) return;
+    if (!sonyDseeHiresDevice(device)) return;
+    const SonyRoutingSnapshot snapshot = sonyQueryRoutingSnapshot(client);
+    if (!snapshot.usesDseeRouting()) return;
+    if (!audio_is_linear_pcm(config->format)) return;
+    if (audio_channel_count_from_out_mask(config->channel_mask) > 2) return;
+    if (config->sample_rate >= 192000) return;
+
+    const uint32_t beforeRate = config->sample_rate;
+    const audio_format_t beforeFmt = config->format;
+    config->sample_rate = 192000;
+    config->format = AUDIO_FORMAT_PCM_FLOAT;
+    ALOGI("%s: DSEE hires, %u Hz fmt 0x%x -> %u Hz fmt 0x%x", __func__, beforeRate,
+          beforeFmt, config->sample_rate, config->format);
 }
 
 void sonyDolbyAdjustOutputFlags(AudioPolicyClientInterface* client, audio_stream_type_t stream,
@@ -227,23 +255,15 @@ bool sonyMusicOutputMatchesRouting(const SonyRoutingSnapshot& snapshot,
             (outputFlags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) == 0;
     const bool onDeepBuffer = (outputFlags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER) != 0;
 
-    if (useDolbyRouting || use360RaRouting) {
+    if (useDolbyRouting || use360RaRouting || useDseeRouting) {
         if (onDirect || (outputFlags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0) {
             return false;
         }
         const bool onPrimary = (outputFlags & AUDIO_OUTPUT_FLAG_PRIMARY) != 0;
         const bool onFast = (outputFlags & AUDIO_OUTPUT_FLAG_FAST) != 0;
-        // deep-buffer/PRIMARY = music DAP (libswdap); FAST(|RAW) = game DAP
-        // (libswgamedap). Reject FAST → invalidate vo han + SoundEnhancement
-        // createEffect DAP status -32 (khong bat duoc Dolby).
+        // deep-buffer/PRIMARY = music (DAP/DSEE); FAST(|RAW) = game DAP
+        // (libswgamedap). Khong ep DSEE sang direct de tranh offload flush.
         return onDeepBuffer || onPrimary || onFast;
-    }
-    if (useDseeRouting) {
-        const bool onPrimary = (outputFlags & AUDIO_OUTPUT_FLAG_PRIMARY) != 0;
-        if (onPrimary || onDeepBuffer) {
-            return false;
-        }
-        return onDirect;
     }
     return true;
 }

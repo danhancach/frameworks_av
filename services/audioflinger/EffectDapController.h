@@ -9,6 +9,8 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "IAfEffect.h"
@@ -47,6 +49,9 @@ public:
     void onSomcExcludedApps(const char* excludedApps);
     // SE doi danh sach app uu tien (exclude/user): refresh ngay ca khi cung pkg dang phat.
     void onEffectPriorityListsChanged();
+    bool isDseeHalOn() const;
+    bool isDseePkgSupported(const std::string& pkg) const;
+    bool queryDseeStreamInfo(const std::string& pkg, int* outFormat, int* outBitrate);
     sp<IAfEffectModule> globalDapEffect();
     void onGlobalMixChainAttached(const sp<IAfPlaybackThread>& thread,
                                   const sp<IAfEffectChain>& chain);
@@ -54,11 +59,13 @@ public:
     void startPropertyWatcher();
     void stopPropertyWatcher();
     bool propertyWatcherRunning() const;
+    void syncDseeStateFromHalOnce();
 
 private:
     EffectDapController();
 
     static bool isUpmixEffect(const sp<IAfEffectBase>& effect);
+    static bool isDseeEffect(const sp<IAfEffectBase>& effect);
     void updateEffectPriority_l();
     bool queryHalUpmixSupported(bool* outSupported) const;
     bool isPlayingPkgPrioritized_l() const;
@@ -84,6 +91,7 @@ private:
     sp<IAfEffectModule> mDapEffect;
     audio_io_handle_t mLastPregainSeedIo = AUDIO_IO_HANDLE_NONE;
     sp<IAfEffectModule> mUpmixEffect;
+    sp<IAfEffectModule> mDseeEffect;
     int mUpmixHeadphoneMode = 0;
     bool m360raContents = false;
     bool mUpmixSupportedPkg = false;
@@ -103,6 +111,11 @@ private:
     bool mInvalidateMusicAfterUnlock = false;
 
     std::atomic<bool> mPropWatchRunning{false};
+    std::atomic<bool> mDseeAudioEnabled{false};
+    mutable Mutex mDseeCacheLock;
+    std::vector<std::string> mDseeExcludedAppsCache;
+    std::unordered_map<std::string, std::pair<int, int>> mDseeCmdCache;
+    std::atomic<int64_t> mDseeLastQueryNs{0};
     bool mPropWatchStarted = false;
     pthread_t mPropWatchThread{};
 };

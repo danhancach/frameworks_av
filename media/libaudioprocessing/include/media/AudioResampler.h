@@ -47,9 +47,13 @@ public:
         DYN_LOW_QUALITY=5,
         DYN_MED_QUALITY=6,
         DYN_HIGH_QUALITY=7,
+        // 10 = DSEE (Sony 1VII), khop stock
+        DSEE_QUALITY=10,
     };
 
     static const CONSTEXPR float UNITY_GAIN_FLOAT = 1.0f;
+
+    static bool qualityIsSupported(src_quality quality);
 
     static AudioResampler* create(audio_format_t format, int inChannelCount,
             int32_t sampleRate, src_quality quality=DEFAULT_QUALITY);
@@ -78,7 +82,9 @@ public:
             AudioBufferProvider* provider) = 0;
 
     virtual void reset();
-    virtual size_t getUnreleasedFrames() const { return mInputIndex; }
+    // Slot 7 (+56) phai la setParameter(int, int) de khop vtable blob 1VII
+    virtual void setParameter(int name, int value);
+    size_t getUnreleasedFrames() const { return mInputIndex; }
 
     // called from destructor, so must not be virtual
     src_quality getQuality() const { return mQuality; }
@@ -155,9 +161,6 @@ protected:
 
 private:
     const src_quality mQuality;
-
-    // Return 'true' if the quality level is supported without explicit request
-    static bool qualityIsSupported(src_quality quality);
 
     // For pthread_once()
     static void init_routine();

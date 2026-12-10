@@ -39,6 +39,8 @@ void sonyDolbyAdjustOutputFlags(AudioPolicyClientInterface* client, audio_stream
                                 audio_output_flags_t* flags);
 void sonyDolbyAdjustOutputFlags(const SonyRoutingSnapshot& snapshot, audio_stream_type_t stream,
                                 audio_output_flags_t* flags);
+void sonyDseeAdjustOutputConfig(AudioPolicyClientInterface* client, audio_stream_type_t stream,
+                                audio_devices_t device, audio_config_t* config);
 bool sonyDseeBlocksOffload(AudioPolicyClientInterface* client, audio_stream_type_t stream);
 void sonyNotifyPlayingPkgUid(AudioPolicyClientInterface* client, audio_io_handle_t io,
                              uid_t uid);

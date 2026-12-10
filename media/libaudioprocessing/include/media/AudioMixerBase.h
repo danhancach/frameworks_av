@@ -84,6 +84,10 @@ public:
                                   // This clears out the resampler's input buffer.
         REMOVE          = 0x4102, // Remove the sample rate converter on this track name;
                                   // the track is restored to the mix sample rate.
+        QUALITY         = 0x4110, // Chon chat luong resampler (Sony 1VII DSEE_QUALITY=10)
+        DSEE_FORMAT     = 0x4120, // Format nguon cho DSEE
+        DSEE_BITRATE    = 0x4121, // Bitrate nguon cho DSEE
+        DSEE_INIT       = 0x4122, // 0 = khoi tao lai DSEE
         // for target RAMP_VOLUME and VOLUME (8 channels max)
         // FIXME use float for these 3 to improve the dynamic range
         VOLUME0         = 0x4200,
@@ -298,6 +302,7 @@ public:
         int32_t        mTeeBufferFrameCount;
 
         uint32_t       mInputFrameSize; // The track input frame size, used for tee buffer
+        AudioResampler::src_quality mResamplerQuality = AudioResampler::DEFAULT_QUALITY;
 
         // consider volume muted only if all channel volume (floating point) is 0.f
         inline bool isVolumeMuted() const {

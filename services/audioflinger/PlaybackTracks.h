@@ -169,6 +169,7 @@ public:
     void setAppMute(bool val) override { mAppMuted = val; }
     bool isAppMuted() const override { return mAppMuted; }
     String8 getPackageName() const override { return mPackageName; }
+    SonyDseeTrackState* sonyDseeState() override { return &mSonyDseeState; }
 
     using SourceMetadatas = std::vector<playback_track_metadata_v7_t>;
     using MetadataInserter = std::back_insert_iterator<SourceMetadatas>;
@@ -391,6 +392,7 @@ private:
     };
 
     String8             mPackageName;
+    SonyDseeTrackState  mSonyDseeState;
 
     void                populateUsageAndContentTypeFromStreamType();
 

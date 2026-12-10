@@ -65,6 +65,7 @@
 #include <media/AudioContainers.h>
 #include <media/AudioDeviceTypeAddr.h>
 #include <media/AudioParameter.h>
+#include <media/AudioResampler.h>
 #include <media/AudioResamplerPublic.h>
 #ifdef ADD_BATTERY_DATA
 #include <media/IMediaPlayerService.h>
@@ -6317,6 +6318,132 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
                 AudioMixer::RESAMPLE,
                 AudioMixer::SAMPLE_RATE,
                 (void *)(uintptr_t)reqSampleRate);
+
+            // stock 1VII: getDseeCommands_l + AudioResamplerDSEE (quality 10)
+            {
+                auto isDseeSupportedDevice = [](const DeviceTypeSet& devices) {
+                    for (audio_devices_t dev : devices) {
+                        switch (dev) {
+                        case AUDIO_DEVICE_OUT_SPEAKER:
+                        case AUDIO_DEVICE_OUT_WIRED_HEADSET:
+                        case AUDIO_DEVICE_OUT_WIRED_HEADPHONE:
+                        case AUDIO_DEVICE_OUT_BLUETOOTH_A2DP:
+                        case AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_HEADPHONES:
+                        case AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_SPEAKER:
+                        case AUDIO_DEVICE_OUT_BLE_HEADSET:
+                        case AUDIO_DEVICE_OUT_BLE_SPEAKER:
+                        case AUDIO_DEVICE_OUT_BLE_BROADCAST:
+                            return true;
+                        default:
+                            break;
+                        }
+                    }
+                    return false;
+                };
+                auto isDseeSupportedRate = [](uint32_t rate) {
+                    switch (rate) {
+                    case 8000:
+                    case 11025:
+                    case 12000:
+                    case 16000:
+                    case 22050:
+                    case 24000:
+                    case 32000:
+                    case 44100:
+                    case 48000:
+                        return true;
+                    default:
+                        return false;
+                    }
+                };
+                EffectDapController* ctrl = EffectDapController::instance();
+                const audio_attributes_t attr = track->attributes();
+                const std::string pkgName = track->getPackageName().c_str();
+                const uint32_t trackChCount =
+                        audio_channel_count_from_out_mask(track->channelMask());
+                SonyDseeTrackState* dseeState = track->sonyDseeState();
+                const bool dseeEligible = (dseeState != nullptr)
+                        && (mType == MIXER)
+                        && (!mMixerBufferEnabled || mMixerBufferFormat == AUDIO_FORMAT_PCM_FLOAT)
+                        && track->streamType() == AUDIO_STREAM_MUSIC
+                        && (trackChCount == 1 || trackChCount == 2)
+                        && audio_is_linear_pcm(track->format())
+                        && (attr.usage == AUDIO_USAGE_MEDIA || attr.usage == AUDIO_USAGE_UNKNOWN)
+                        && (attr.content_type == AUDIO_CONTENT_TYPE_UNKNOWN
+                            || attr.content_type == AUDIO_CONTENT_TYPE_MUSIC
+                            || attr.content_type == AUDIO_CONTENT_TYPE_MOVIE)
+                        && isDseeSupportedDevice(outDeviceTypes_l())
+                        && isDseeSupportedRate(reqSampleRate)
+                        && ctrl != nullptr
+                        && ctrl->isDseeHalOn()
+                        && ctrl->isDseePkgSupported(pkgName);
+
+                if (dseeEligible) {
+                    const bool needApply = !dseeState->active
+                            || dseeState->appliedSr != reqSampleRate;
+                    const bool needInfo = needApply
+                            || dseeState->appliedFormat == INT32_MIN;
+                    int fmt = 1;
+                    int bitrate = -1;
+                    const bool infoOk = needInfo
+                            && ctrl->queryDseeStreamInfo(pkgName, &fmt, &bitrate);
+                    if (needApply) {
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::REMOVE, nullptr);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::QUALITY,
+                            (void *)(uintptr_t)AudioResampler::DSEE_QUALITY);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::SAMPLE_RATE,
+                            (void *)(uintptr_t)reqSampleRate);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::DSEE_FORMAT,
+                            (void *)(uintptr_t)fmt);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::DSEE_BITRATE,
+                            (void *)(uintptr_t)bitrate);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::DSEE_INIT, nullptr);
+                        dseeState->active = true;
+                        dseeState->appliedSr = reqSampleRate;
+                        dseeState->appliedFormat = infoOk ? fmt : INT32_MIN;
+                        dseeState->appliedBitrate = infoOk ? bitrate : INT32_MIN;
+                        ALOGI("sony dsee track %d pkg=%s sr=%u fmt=%d bitrate=%d infoOk=%d%s",
+                                trackId, pkgName.c_str(), reqSampleRate, fmt, bitrate,
+                                infoOk ? 1 : 0, infoOk ? "" : " fallback");
+                    } else if (infoOk
+                            && (dseeState->appliedFormat != fmt
+                                || dseeState->appliedBitrate != bitrate)) {
+                        // Thong tin tu effect den tre: cap nhat DRX, khong tao lai resampler
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::DSEE_FORMAT,
+                            (void *)(uintptr_t)fmt);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::DSEE_BITRATE,
+                            (void *)(uintptr_t)bitrate);
+                        mAudioMixer->setParameter(
+                            trackId, AudioMixer::RESAMPLE, AudioMixer::DSEE_INIT, nullptr);
+                        dseeState->appliedFormat = fmt;
+                        dseeState->appliedBitrate = bitrate;
+                        ALOGI("sony dsee track %d pkg=%s cap nhat fmt=%d bitrate=%d (tre)",
+                                trackId, pkgName.c_str(), fmt, bitrate);
+                    }
+                } else if (dseeState != nullptr && dseeState->active) {
+                    mAudioMixer->setParameter(
+                        trackId, AudioMixer::RESAMPLE, AudioMixer::REMOVE, nullptr);
+                    mAudioMixer->setParameter(
+                        trackId, AudioMixer::RESAMPLE, AudioMixer::QUALITY,
+                        (void *)(uintptr_t)AudioResampler::DEFAULT_QUALITY);
+                    mAudioMixer->setParameter(
+                        trackId, AudioMixer::RESAMPLE, AudioMixer::SAMPLE_RATE,
+                        (void *)(uintptr_t)reqSampleRate);
+                    dseeState->active = false;
+                    dseeState->appliedSr = 0;
+                    dseeState->appliedFormat = INT32_MIN;
+                    dseeState->appliedBitrate = INT32_MIN;
+                    ALOGI("sony dsee track %d tat DSEE -> DEFAULT_QUALITY", trackId);
+                }
+            }
 
             mAudioMixer->setParameter(
                 trackId,

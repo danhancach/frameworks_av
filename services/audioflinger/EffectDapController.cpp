@@ -12,7 +12,10 @@
 #include <binder/PermissionController.h>
 #include <media/AudioEffect.h>
 #include <media/AudioParameter.h>
+#include <system/audio_effect.h>
 #include <strings.h>
+#include <cstring>
+#include <chrono>
 #include <vector>
 #include <string>
 #include <sys/system_properties.h>
@@ -30,6 +33,9 @@ constexpr const char* kDolbyEnabledProp = "persist.audio.dolby.enabled";
 
 void* dolbyPropertyWatchEntry(void* /*arg*/) {
     ALOGI("sony dolby bypass watcher started");
+    if (EffectDapController* ctrl = EffectDapController::instance()) {
+        ctrl->syncDseeStateFromHalOnce();
+    }
     uint32_t serial = 0;
     const prop_info* pi = nullptr;
     while (EffectDapController::instance() != nullptr &&
@@ -239,6 +245,99 @@ bool EffectDapController::isUpmixEffect(const sp<IAfEffectBase>& effect) {
             || memcmp(&effect->desc().type, &kUpmixUuid, sizeof(effect_uuid_t)) == 0;
 }
 
+bool EffectDapController::isDseeEffect(const sp<IAfEffectBase>& effect) {
+    if (effect == nullptr) {
+        return false;
+    }
+    static const effect_uuid_t kDseeUuid = {
+        0x0ca9dd34, 0x7a41, 0x11ee, 0xb962, {0x02, 0x42, 0xac, 0x12, 0x00, 0x02}};
+    return memcmp(&effect->desc().uuid, &kDseeUuid, sizeof(effect_uuid_t)) == 0
+            || memcmp(&effect->desc().type, &kDseeUuid, sizeof(effect_uuid_t)) == 0;
+}
+
+bool EffectDapController::isDseeHalOn() const {
+    return mDseeAudioEnabled.load();
+}
+
+bool EffectDapController::isDseePkgSupported(const std::string& pkg) const {
+    Mutex::Autolock _dl(mDseeCacheLock);
+    return !pkgInSomcList(pkg, mDseeExcludedAppsCache);
+}
+
+bool EffectDapController::queryDseeStreamInfo(const std::string& pkg, int* outFormat,
+                                              int* outBitrate) {
+    if (outFormat == nullptr || outBitrate == nullptr) {
+        return false;
+    }
+    *outFormat = 1; // AUDIO_FORMAT_PCM_16_BIT mac dinh
+    *outBitrate = -1;
+    if (pkg.empty()) {
+        return false;
+    }
+    {
+        Mutex::Autolock _dl(mDseeCacheLock);
+        const auto it = mDseeCmdCache.find(pkg);
+        if (it != mDseeCmdCache.end()) {
+            *outFormat = it->second.first;
+            *outBitrate = it->second.second;
+            return true;
+        }
+    }
+    sp<IAfEffectModule> dseeEffect;
+    {
+        Mutex::Autolock _dl(mDseeCacheLock);
+        dseeEffect = mDseeEffect;
+    }
+    if (dseeEffect == nullptr) {
+        return false;
+    }
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t lastNs = mDseeLastQueryNs.load();
+    if (lastNs != 0 && nowNs - lastNs < 200LL * 1000 * 1000) {
+        return false;
+    }
+    mDseeLastQueryNs.store(nowNs);
+
+    // Goi EFFECT_CMD_GET_PARAM theo format getParams cua libdseeaidl.so:
+    // data[0..3] = cmdId(0), pkg tai +16, reply format tai +16, bitrate tai +20.
+    // effect_param_t = {status, psize, vsize} = 12 byte nen maxReplySize phai du
+    // 12 + roundUp(psize,4) + vsize, neu khong EffectModule::command tra -EINVAL.
+    const uint32_t pkgLen = static_cast<uint32_t>(pkg.size() + 1);
+    const uint32_t psize = 4 + pkgLen;
+    const uint32_t alignedPsize = (psize + 3u) & ~3u;
+    const int32_t maxReplySize = static_cast<int32_t>(
+            sizeof(effect_param_t) + alignedPsize + 8 /*vsize*/ + 4 /*du phong*/);
+    std::vector<uint8_t> req(sizeof(effect_param_t) + psize, 0);
+    effect_param_t* param = reinterpret_cast<effect_param_t*>(req.data());
+    param->status = 0;
+    param->psize = psize;
+    param->vsize = 8;
+    memcpy(req.data() + sizeof(effect_param_t) + sizeof(int32_t), pkg.c_str(), pkgLen);
+
+    std::vector<uint8_t> reply;
+    const status_t rc = dseeEffect->command(EFFECT_CMD_GET_PARAM, req, maxReplySize, &reply);
+    if (rc != NO_ERROR || reply.size() < 24) {
+        ALOGW("%s() GET_PARAM that bai pkg=%s rc=%d reply=%zu maxReply=%d",
+                __func__, pkg.c_str(), rc, reply.size(), maxReplySize);
+        return false;
+    }
+    int32_t fmt = 1;
+    int32_t br = -1;
+    memcpy(&fmt, reply.data() + 16, sizeof(int32_t));
+    memcpy(&br, reply.data() + 20, sizeof(int32_t));
+    if (fmt <= 0) {
+        return false;
+    }
+    {
+        Mutex::Autolock _dl(mDseeCacheLock);
+        mDseeCmdCache[pkg] = std::make_pair(fmt, br);
+    }
+    *outFormat = fmt;
+    *outBitrate = br;
+    return true;
+}
+
 status_t EffectDapController::setSkipEffectProcess_l(const sp<IAfEffectModule>& effect, bool skip) {
     if (effect == nullptr) {
         return NO_INIT;
@@ -281,6 +380,39 @@ bool EffectDapController::queryHalUpmixSupported(bool* outSupported) const {
         return true;
     }
     return false;
+}
+
+// Doc trang thai DSEE tu HAL 1 lan sau khi audioserver khoi dong.
+// Chay tren property watcher thread, khong chay tren mixer thread (tranh dao lock).
+void EffectDapController::syncDseeStateFromHalOnce() {
+    for (int i = 0; i < 10; ++i) {
+        AudioFlinger* af = mAudioFlinger;
+        if (af == nullptr) {
+            return;
+        }
+        const String8 result = af->querySonyHalParameters(String8("dsee_hx_state"));
+        if (result.length() != 0) {
+            AudioParameter param(result);
+            String8 str;
+            int value = 0;
+            bool found = false;
+            bool dseeOn = false;
+            if (param.get(String8("dsee_hx_state"), str) == NO_ERROR) {
+                dseeOn = str == "1" || str == "true";
+                found = true;
+            } else if (param.getInt(String8("dsee_hx_state"), value) == NO_ERROR) {
+                dseeOn = value != 0;
+                found = true;
+            }
+            if (found) {
+                ALOGI("%s() HAL dsee=%d", __func__, dseeOn ? 1 : 0);
+                updateBypassFromDseeHalState(dseeOn);
+                return;
+            }
+        }
+        usleep(500 * 1000);
+    }
+    ALOGW("%s() khong doc duoc dsee_hx_state tu HAL", __func__);
 }
 
 void EffectDapController::finishUpmixPriorityRefresh(uid_t expectedUid,
@@ -429,6 +561,10 @@ void EffectDapController::onSomcExcludedApps(const char* excludedApps) {
             return;
         }
         mExcludedApps = std::move(next);
+        {
+            Mutex::Autolock _dl(mDseeCacheLock);
+            mDseeExcludedAppsCache = mExcludedApps;
+        }
         uid = mPlayingPkgUid;
         pkgName = mPlayingPkgName;
         ALOGI("%s: excluded=%zu playing_pkg=%s", __func__, mExcludedApps.size(),
@@ -454,6 +590,8 @@ void EffectDapController::onSomcAppLists(const char* prioritizedApps, const char
         }
         if (exclChanged) {
             mExcludedApps = std::move(nextExcl);
+            Mutex::Autolock _dl(mDseeCacheLock);
+            mDseeExcludedAppsCache = mExcludedApps;
         }
         uid = mPlayingPkgUid;
         pkgName = mPlayingPkgName;
@@ -583,6 +721,15 @@ void EffectDapController::effectCreated(const sp<IAfEffectModule>& effect,
               mUpmixHeadphoneMode);
         return;
     }
+    if (isDseeEffect(effect)) {
+        {
+            Mutex::Autolock _dl(mDseeCacheLock);
+            mDseeEffect = effect;
+            mDseeCmdCache.clear();
+        }
+        ALOGI("%s() DSEE effect attached session %d", __func__, effect->sessionId());
+        return;
+    }
     if (!isDapEffect(effect)) {
         return;
     }
@@ -619,6 +766,16 @@ void EffectDapController::effectReleased(const sp<IAfEffectModule>& effect) {
             mUpmixEffect.clear();
         }
         ALOGD("%s() 360 Upmix released %p", __func__, effect.get());
+        return;
+    }
+    if (isDseeEffect(effect)) {
+        {
+            Mutex::Autolock _dl(mDseeCacheLock);
+            if (mDseeEffect == effect) {
+                mDseeEffect.clear();
+            }
+        }
+        ALOGD("%s() DSEE effect released %p", __func__, effect.get());
         return;
     }
     if (!isDapEffect(effect)) {
@@ -681,7 +838,6 @@ void EffectDapController::updateBypassFromDolbyHalState(bool dolbyOn) {
 }
 
 void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
-    bool shouldInvalidate = false;
     {
         Mutex::Autolock _l(mLock);
         const bool halChanged = (mDseeHalOn != dseeOn);
@@ -689,25 +845,17 @@ void EffectDapController::updateBypassFromDseeHalState(bool dseeOn) {
         if (halChanged) {
             ALOGI("%s() hal dsee=%d", __func__, dseeOn ? 1 : 0);
         }
-        char value[PROPERTY_VALUE_MAX] = {};
-        property_get(kDolbyEnabledProp, value, "0");
-        const bool dolbyOn = mDolbyHalOn || parseDolbyEnabledProp(value);
-        if (halChanged && dolbyOn) {
-            // Routing stays on deep_buffer but PAL may latch DSEE on the open stream.
-            mInvalidateMusicAfterUnlock = true;
-        }
         updateBypassFromProperty_l();
-        shouldInvalidate = consumeInvalidateAfterUnlock_l();
+        (void)consumeInvalidateAfterUnlock_l();
     }
-    const int dseeSleepUs = dseeOn
-            ? property_get_int32("vendor.audio.invalidate_sleep_dsee_on", 50000)
-            : property_get_int32("vendor.audio.invalidate_sleep_dsee_off", 120000);
-    runAfterRoutingUpdate(shouldInvalidate, dseeSleepUs);
+    // 1VII xu ly DSEE trong AIDL effect, khong tear-down/invalidate track khi bat/tat
+    runAfterRoutingUpdate(false);
 }
 
 void EffectDapController::finishRoutingUpdate_l(bool dolbyOn) {
     const bool dseeRoute = mDseeHalOn && (!dolbyOn || mUpmixSupportedPkg);
     const bool dolbyMixerRoute = dolbyOn && !dseeRoute;
+    mDseeAudioEnabled.store(dseeRoute);
     if (!mEffectiveRoutingInitialized) {
         mEffectiveDolbyRoute = dolbyMixerRoute;
         mEffectiveDseeRoute = dseeRoute;
@@ -715,12 +863,11 @@ void EffectDapController::finishRoutingUpdate_l(bool dolbyOn) {
         return;
     }
     if (mEffectiveDseeRoute != dseeRoute) {
-        ALOGI("%s() dsee route changed %d->%d (dolby %d->%d), invalidate music",
+        ALOGI("%s() dsee route changed %d->%d (dolby %d->%d), khong invalidate",
               __func__, mEffectiveDseeRoute ? 1 : 0, dseeRoute ? 1 : 0,
               mEffectiveDolbyRoute ? 1 : 0, dolbyMixerRoute ? 1 : 0);
         mEffectiveDseeRoute = dseeRoute;
         mEffectiveDolbyRoute = dolbyMixerRoute;
-        mInvalidateMusicAfterUnlock = true;
         return;
     }
     // Dolby mixer on/off stays on deep_buffer — stock does not invalidate for that alone.

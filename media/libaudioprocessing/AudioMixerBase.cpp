@@ -443,6 +443,35 @@ void AudioMixerBase::setParameter(int name, int target, int param, void *value)
             track->sampleRate = mSampleRate;
             invalidate();
             break;
+        case QUALITY: {
+            const auto quality = static_cast<AudioResampler::src_quality>(valueInt);
+            if (AudioResampler::qualityIsSupported(quality)
+                    && track->mResamplerQuality != quality) {
+                track->mResamplerQuality = quality;
+                ALOGV("setParameter(RESAMPLE, QUALITY, %d)", valueInt);
+                invalidate();
+            }
+            } break;
+        case DSEE_FORMAT:
+            if (track->mResamplerQuality == AudioResampler::DSEE_QUALITY
+                    && track->mResampler.get() != nullptr) {
+                track->mResampler->setParameter(0x4002, valueInt);
+            }
+            break;
+        case DSEE_BITRATE:
+            if (track->mResamplerQuality == AudioResampler::DSEE_QUALITY
+                    && track->mResampler.get() != nullptr) {
+                track->mResampler->setParameter(0x4003, valueInt);
+            }
+            break;
+        case DSEE_INIT:
+            if (track->mResamplerQuality == AudioResampler::DSEE_QUALITY
+                    && track->mResampler.get() != nullptr) {
+                track->mResampler->setParameter(0x4001, static_cast<int>(track->sampleRate));
+                track->mResampler->setParameter(0x4004, valueInt);
+                invalidate();
+            }
+            break;
         default:
             LOG_ALWAYS_FATAL("setParameter resample: bad param %d", param);
         }
@@ -489,8 +518,10 @@ void AudioMixerBase::setParameter(int name, int target, int param, void *value)
 
 bool AudioMixerBase::TrackBase::setResampler(uint32_t trackSampleRate, uint32_t devSampleRate)
 {
-    if (trackSampleRate != devSampleRate || mResampler.get() != nullptr) {
-        if (sampleRate != trackSampleRate) {
+    const bool forceDsee = (mResamplerQuality == AudioResampler::DSEE_QUALITY
+            && mMixerInFormat == AUDIO_FORMAT_PCM_FLOAT);
+    if (trackSampleRate != devSampleRate || mResampler.get() != nullptr || forceDsee) {
+        if (sampleRate != trackSampleRate || (mResampler.get() == nullptr && forceDsee)) {
             sampleRate = trackSampleRate;
             if (mResampler.get() == nullptr) {
                 ALOGV("Creating resampler from track %d Hz to device %d Hz",
@@ -500,7 +531,9 @@ bool AudioMixerBase::TrackBase::setResampler(uint32_t trackSampleRate, uint32_t 
                 // FIXME this is flawed for dynamic sample rates, as we choose the resampler
                 // quality level based on the initial ratio, but that could change later.
                 // Should have a way to distinguish tracks with static ratios vs. dynamic ratios.
-                if (isMusicRate(trackSampleRate)) {
+                if (forceDsee) {
+                    quality = AudioResampler::DSEE_QUALITY;
+                } else if (isMusicRate(trackSampleRate)) {
                     quality = AudioResampler::DEFAULT_QUALITY;
                 } else {
                     quality = AudioResampler::DYN_LOW_QUALITY;

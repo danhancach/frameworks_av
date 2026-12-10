@@ -1530,6 +1530,9 @@ status_t AudioPolicyManager::getOutputForAttrInt(
     if ((resultAttr->flags & AUDIO_FLAG_HW_AV_SYNC) != 0) {
         *flags = (audio_output_flags_t)(*flags | AUDIO_OUTPUT_FLAG_HW_AV_SYNC);
     }
+    if (!outputDevices.isEmpty()) {
+        sonyDseeAdjustOutputConfig(mpClientInterface, *stream, outputDevices[0]->type(), config);
+    }
 
     // Set incall music only if device was explicitly set, and fallback to the device which is
     // chosen by the engine if not.

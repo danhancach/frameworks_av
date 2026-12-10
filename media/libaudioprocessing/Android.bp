@@ -90,6 +90,7 @@ cc_library_static {
         "AudioResamplerCubic.cpp",
         "AudioResamplerDyn.cpp",
         "AudioResamplerSinc.cpp",
+        "SonyDseeResampler.cpp",
     ],
 
     arch: {

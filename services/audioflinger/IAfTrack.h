@@ -34,9 +34,18 @@
 #include <utils/RefBase.h>
 #include <vibrator/ExternalVibration.h>
 
+#include <cstdint>
 #include <vector>
 
 namespace android {
+
+// Trang thai DSEE cho 1 track; mixer thread doc/ghi truc tiep
+struct SonyDseeTrackState {
+    bool active = false;
+    uint32_t appliedSr = 0;
+    int32_t appliedFormat = INT32_MIN;   // INT32_MIN = chua co thong tin tu effect
+    int32_t appliedBitrate = INT32_MIN;
+};
 
 class Client;
 class ResamplerBufferProvider;
@@ -212,6 +221,7 @@ public:
     virtual float getAppVolume() const { return 1.0f; }
     virtual bool isAppMuted() const { return false; }
     virtual String8 getPackageName() const { return String8(); }
+    virtual SonyDseeTrackState* sonyDseeState() { return nullptr; }
 
     virtual void invalidate() = 0;
     virtual void poison() = 0;

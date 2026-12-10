@@ -1770,20 +1770,16 @@ bool isSonyEffectRoutingParameter(const char* keyValuePairs) {
             || strstr(keyValuePairs, "360ra_contents") != nullptr;
 }
 
-bool sonyNeedsFullMusicInvalidate(const char* keyValuePairs) {
-    if (keyValuePairs == nullptr) {
-        return false;
-    }
-    // Stock: invalidate when DSEE routing (DIRECT vs mixer) may change — not on Dolby ON/OFF.
-    return strstr(keyValuePairs, "dsee_hx_state") != nullptr;
+bool sonyNeedsFullMusicInvalidate(const char* /* keyValuePairs */) {
+    // 1VII xu ly DSEE trong AIDL effect, khong can tear-down track khi bat/tat
+    return false;
 }
 
 bool sonyShouldScheduleMusicInvalidate(const char* keyValuePairs) {
     if (keyValuePairs == nullptr) {
         return false;
     }
-    return strstr(keyValuePairs, "dsee_hx_state") != nullptr
-            || strstr(keyValuePairs, "is_dsee_prioritized") != nullptr;
+    return strstr(keyValuePairs, "is_dsee_prioritized") != nullptr;
 }
 
 int sonyInvalidateSleepBeforeUs(const char* keyValuePairs) {
