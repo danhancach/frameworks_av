@@ -263,6 +263,12 @@ bool sonyMusicOutputMatchesRouting(const SonyRoutingSnapshot& snapshot,
     const bool onDeepBuffer = (outputFlags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER) != 0;
 
     if (useDolbyRouting || use360RaRouting || useDseeRouting) {
+        // Khi chi bat 360 Upmix (danh cho stereo <= 2 kenh), nhac multichannel (5.1)
+        // duoc phep di cong SPATIALIZER neu khong co Dolby/DSEE/native-360RA.
+        if ((outputFlags & AUDIO_OUTPUT_FLAG_SPATIALIZER) != 0 &&
+                !snapshot.blocksSpatializer()) {
+            return true;
+        }
         if (onDirect || (outputFlags & AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD) != 0) {
             return false;
         }

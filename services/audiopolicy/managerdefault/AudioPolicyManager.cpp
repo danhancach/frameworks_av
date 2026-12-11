@@ -9088,6 +9088,11 @@ bool AudioPolicyManager::shouldBeSpatialized(const audio_attributes_t *attr,
     if (config != nullptr && sony360RaEnabled() && sonyIs360RaChannelMask(config->channel_mask)) {
         return false;
     }
+    // Dolby/DSEE/native-360RA routing chi chay tren mixer path (DAP/DSEE).
+    // Rieng upmixModeActive chi ap dung cho stereo <= 2 kenh; nhac 5.1 van can vao SPATIALIZER.
+    if (sonyQueryRoutingSnapshot(mpClientInterface).blocksSpatializer()) {
+        return false;
+    }
     if (mSpatializerOutput != nullptr && canBeSpatializedInt(attr, config, devices)
             && ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_DIRECT)) == 0)
             && checkHapticCompatibilityOnSpatializerOutput(config, session)

@@ -27,6 +27,11 @@ struct SonyRoutingSnapshot {
     bool usesDolbyRouting() const {
         return dolbyEnabled && !(dseeEnabled && sonyWinsOverDolby);
     }
+    // Dolby, DSEE va 360RA native di mixer path (DAP/DSEE); chi 360 Upmix
+    // (stereo) tuong thich voi cong SPATIALIZER.
+    bool blocksSpatializer() const {
+        return usesDolbyRouting() || usesDseeRouting() || contents360Active;
+    }
 };
 
 SonyRoutingSnapshot sonyQueryRoutingSnapshot(AudioPolicyClientInterface* client);
