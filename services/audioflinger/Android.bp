@@ -143,7 +143,6 @@ cc_defaults {
 
     header_libs: [
         "libaudiohal_headers", // required for AudioFlinger
-        "vendor.dolby.hardware.dms@2.0_headers",
     ],
 
     shared_libs: [
@@ -183,8 +182,6 @@ cc_defaults {
         "libsounddose",
         "libutils",
         "libvibrator",
-        "libhidlbase",
-        "vendor.dolby.hardware.dms@2.0",
         "packagemanager_aidl-cpp",
     ],
 }

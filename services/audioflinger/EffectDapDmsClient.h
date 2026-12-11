@@ -1,5 +1,5 @@
 /*
- * Dolby DMS HIDL client for audioserver EffectDapController (Sony stock parity).
+ * Dolby DMS AIDL client (libbinder_ndk) for audioserver EffectDapController.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -28,15 +28,14 @@ public:
     void refreshCachedState();
 
 private:
-    friend struct HidlState;
+    struct BinderState;
+    struct CallbackGate;
 
     void onDapParamUpdate(const std::vector<uint8_t>& params);
     void onServiceDied();
 
-    struct HidlState;
-    struct CallbackGate;
     std::shared_ptr<CallbackGate> mGate;
-    std::unique_ptr<HidlState> mHidl;
+    std::unique_ptr<BinderState> mState;
 
     Mutex mLock;
     ParamUpdateFn mOnParamUpdate;
