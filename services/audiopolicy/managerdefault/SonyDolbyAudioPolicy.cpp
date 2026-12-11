@@ -196,7 +196,7 @@ bool sonyDseeHiresDevice(audio_devices_t device) {
 }
 }  // namespace
 
-/* DSEE can 192 kHz: mo output o 192k/FLOAT ngay tu dau de AudioFlinger
+/* DSEE can sample rate cao (96/192 kHz) va FLOAT ngay tu dau de AudioFlinger
    resample truoc khi vao PAL (khong switch stream giua luc phat). */
 void sonyDseeAdjustOutputConfig(AudioPolicyClientInterface* client, audio_stream_type_t stream,
                                 audio_devices_t device, audio_config_t* config) {
@@ -206,11 +206,18 @@ void sonyDseeAdjustOutputConfig(AudioPolicyClientInterface* client, audio_stream
     if (!snapshot.usesDseeRouting()) return;
     if (!audio_is_linear_pcm(config->format)) return;
     if (audio_channel_count_from_out_mask(config->channel_mask) > 2) return;
-    if (config->sample_rate >= 192000) return;
+
+    int targetRate = 192000;
+    int halRate = 0;
+    if (sonyGetHalInt(client, "dsee_upscale_rate", &halRate)
+            && (halRate == 96000 || halRate == 192000)) {
+        targetRate = halRate;
+    }
+    if (config->sample_rate >= static_cast<uint32_t>(targetRate)) return;
 
     const uint32_t beforeRate = config->sample_rate;
     const audio_format_t beforeFmt = config->format;
-    config->sample_rate = 192000;
+    config->sample_rate = static_cast<uint32_t>(targetRate);
     config->format = AUDIO_FORMAT_PCM_FLOAT;
     ALOGI("%s: DSEE hires, %u Hz fmt 0x%x -> %u Hz fmt 0x%x", __func__, beforeRate,
           beforeFmt, config->sample_rate, config->format);
